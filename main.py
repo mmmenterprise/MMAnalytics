@@ -67,18 +67,79 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
 # ---------------------------------------------------------------------------
 @app.get("/dashboard/summary")
 def dashboard_summary(user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
-    # Placeholder values — replace with real calculations later
+    from sqlalchemy import func
+    seven_days_ago = datetime.utcnow() - timedelta(days=7)
+
+    sales_q = db.query(
+        func.coalesce(func.sum(models.SalesDocument.transaction_total_amt), 0),
+        func.coalesce(func.sum(models.SalesDocument.sold_qty), 0)
+    ).filter(
+        models.SalesDocument.user_id == user.user_id,
+        models.SalesDocument.created_datetime >= seven_days_ago
+    ).first()
+
+    total_sales = float(sales_q[0] or 0)
+    units_sold = float(sales_q[1] or 0)
+
+    stockout_risks = db.query(func.count(models.Inventory.id)).filter(
+        models.Inventory.user_id == user.user_id,
+        models.Inventory.qtyqty <= 2
+    ).scalar() or 0
+
+    excess_inventory = db.query(func.count(models.Inventory.id)).filter(
+        models.Inventory.user_id == user.user_id,
+        models.Inventory.qtyqty >= 50
+    ).scalar() or 0
+
     return {
-        "total_sales": "$0.00",
-        "units_sold": 0,
-        "stockout_risks": 0,
-        "excess_inventory": 0
+        "total_sales": f"${total_sales:,.2f}",
+        "units_sold": int(units_sold),
+        "stockout_risks": int(stockout_risks),
+        "excess_inventory": int(excess_inventory)
     }
 
 @app.get("/dashboard/recommendations")
 def dashboard_recommendations(user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
-    # Placeholder — return empty list for now
-    return []
+    from sqlalchemy import func
+
+    # Low on-hand items (qty <= 5), with item description and store name
+    rows = db.query(
+        models.Inventory.sid,
+        models.Inventory.qtystoresid,
+        models.Inventory.qtyqty,
+        models.Item.description1,
+        models.Store.storename
+    ).outerjoin(
+        models.Item,
+        (models.Item.user_id == models.Inventory.user_id) &
+        (models.Item.sid == models.Inventory.sid)
+    ).outerjoin(
+        models.Store,
+        (models.Store.user_id == models.Inventory.user_id) &
+        (models.Store.storesid == models.Inventory.qtystoresid)
+    ).filter(
+        models.Inventory.user_id == user.user_id,
+        models.Inventory.qtyqty <= 5
+    ).order_by(models.Inventory.qtyqty).limit(50).all()
+
+    results = []
+    for sid, storesid, on_hand, desc, store_name in rows:
+        on_order = db.query(func.coalesce(func.sum(models.OpenPO.qty_on_order), 0)).filter(
+            models.OpenPO.user_id == user.user_id,
+            models.OpenPO.sid == sid,
+            models.OpenPO.storesid == storesid
+        ).scalar() or 0
+
+        results.append({
+            "sid": sid,
+            "description": desc or sid,
+            "storesid": storesid,
+            "store_name": store_name or storesid,
+            "on_hand": float(on_hand or 0),
+            "on_order": float(on_order)
+        })
+
+    return results
 
 # ---------------------------------------------------------------------------
 # Ask AI
