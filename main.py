@@ -66,16 +66,20 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
 # Dashboard endpoints
 # ---------------------------------------------------------------------------
 @app.get("/dashboard/summary")
-def dashboard_summary(user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+def dashboard_summary(
+    days: int = 7,
+    user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
     from sqlalchemy import func
-    seven_days_ago = datetime.utcnow() - timedelta(days=7)
+    cutoff = datetime.utcnow() - timedelta(days=days)
 
     sales_q = db.query(
         func.coalesce(func.sum(models.SalesDocument.transaction_total_amt), 0),
         func.coalesce(func.sum(models.SalesDocument.sold_qty), 0)
     ).filter(
         models.SalesDocument.user_id == user.user_id,
-        models.SalesDocument.created_datetime >= seven_days_ago
+        models.SalesDocument.created_datetime >= cutoff
     ).first()
 
     total_sales = float(sales_q[0] or 0)
@@ -95,7 +99,8 @@ def dashboard_summary(user: models.User = Depends(get_current_user), db: Session
         "total_sales": f"${total_sales:,.2f}",
         "units_sold": int(units_sold),
         "stockout_risks": int(stockout_risks),
-        "excess_inventory": int(excess_inventory)
+        "excess_inventory": int(excess_inventory),
+        "days": days
     }
 
 @app.get("/dashboard/recommendations")
