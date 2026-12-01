@@ -20,12 +20,28 @@
   <main class="dashboard">
     <section class="summary-cards">
       <div class="card">
-        <h3 id="sales-label">Total Sales (Last 7 Days)</h3>
-        <p class="metric" id="total-sales">—</p>
+        <h3>Sold Qty</h3>
+        <p class="metric" id="sold-qty">—</p>
       </div>
       <div class="card">
-        <h3>Units Sold</h3>
-        <p class="metric" id="units-sold">—</p>
+        <h3>Sold P$</h3>
+        <p class="metric" id="sold-p">—</p>
+      </div>
+      <div class="card">
+        <h3>Turn</h3>
+        <p class="metric" id="turn">—</p>
+      </div>
+      <div class="card">
+        <h3>GMROI</h3>
+        <p class="metric" id="gmroi">—</p>
+      </div>
+      <div class="card">
+        <h3>Stock/Sales</h3>
+        <p class="metric" id="stock-sales">—</p>
+      </div>
+      <div class="card">
+        <h3>Sell Thru</h3>
+        <p class="metric" id="sell-thru">—</p>
       </div>
       <div class="card">
         <h3>Stockout Risks</h3>
@@ -41,8 +57,10 @@
       <div class="section-header">
         <h2>Store Sales</h2>
         <select id="period-select">
-          <option value="7" selected>Last 7</option>
-          <option value="30">Last 30</option>
+          <option value="7d" selected>7 Days</option>
+          <option value="30d">30 Days</option>
+          <option value="mtd">MTD</option>
+          <option value="ytd">YTD</option>
         </select>
       </div>
       <div class="chart-placeholder" id="sales-chart">
@@ -52,23 +70,29 @@
 
     <section class="recommendations">
       <div class="section-header">
-        <h2>Recommendations</h2>
-        <button id="review-items-btn" class="btn-primary">Review Items</button>
+        <h2>Item Performance</h2>
       </div>
-      <table id="recommendations-table">
-        <thead>
-          <tr>
-            <th>Item</th>
-            <th>Store</th>
-            <th>On Hand</th>
-            <th>On Order</th>
-            <th>Action</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr><td colspan="5" class="empty">Loading recommendations…</td></tr>
-        </tbody>
-      </table>
+      <div style="overflow-x:auto;">
+        <table id="items-table">
+          <thead>
+            <tr>
+              <th>Item</th>
+              <th>Store</th>
+              <th>Sold Qty</th>
+              <th>Sold P$</th>
+              <th>Turn</th>
+              <th>GMROI</th>
+              <th>Stock/Sales</th>
+              <th>Sell Thru</th>
+              <th>Stockout</th>
+              <th>Excess</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td colspan="10" class="empty">Loading…</td></tr>
+          </tbody>
+        </table>
+      </div>
     </section>
   </main>
 

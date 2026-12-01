@@ -65,25 +65,73 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
 # ---------------------------------------------------------------------------
 # Dashboard endpoints
 # ---------------------------------------------------------------------------
+def _period_cutoff(period: str):
+    now = datetime.utcnow()
+    if period == "30d":
+        return now - timedelta(days=30)
+    if period == "mtd":
+        return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    if period == "ytd":
+        return now.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+    return now - timedelta(days=7)  # default 7d
+
 @app.get("/dashboard/summary")
 def dashboard_summary(
-    days: int = 7,
+    period: str = "7d",
     user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     from sqlalchemy import func
-    cutoff = datetime.utcnow() - timedelta(days=days)
+    cutoff = _period_cutoff(period)
 
+    # Sales aggregates for the period (including COGS from lines)
     sales_q = db.query(
-        func.coalesce(func.sum(models.SalesDocument.transaction_total_amt), 0),
-        func.coalesce(func.sum(models.SalesDocument.sold_qty), 0)
+        func.coalesce(func.sum(models.SalesDocument.sold_qty), 0),
+        func.coalesce(func.sum(models.SalesDocument.transaction_total_amt), 0)
     ).filter(
         models.SalesDocument.user_id == user.user_id,
         models.SalesDocument.created_datetime >= cutoff
     ).first()
 
-    total_sales = float(sales_q[0] or 0)
-    units_sold = float(sales_q[1] or 0)
+    sold_qty = float(sales_q[0] or 0)
+    sold_p = float(sales_q[1] or 0)
+
+    # COGS from sales lines
+    cogs = db.query(
+        func.coalesce(func.sum(models.SalesLine.quantity * models.SalesLine.cost), 0)
+    ).join(
+        models.SalesDocument,
+        (models.SalesDocument.user_id == models.SalesLine.user_id) &
+        (models.SalesDocument.sid == models.SalesLine.document_sid)
+    ).filter(
+        models.SalesLine.user_id == user.user_id,
+        models.SalesDocument.created_datetime >= cutoff
+    ).scalar() or 0
+    cogs = float(cogs)
+    gross_margin = sold_p - cogs
+
+    # Inventory totals (current on-hand)
+    inv_q = db.query(
+        func.coalesce(func.sum(models.Inventory.qtyqty), 0)
+    ).filter(models.Inventory.user_id == user.user_id).scalar() or 0
+    on_hand_qty = float(inv_q)
+
+    # Approximate inventory cost (on-hand * item cost)
+    inv_cost = db.query(
+        func.coalesce(func.sum(models.Inventory.qtyqty * models.Item.cost), 0)
+    ).join(
+        models.Item,
+        (models.Item.user_id == models.Inventory.user_id) &
+        (models.Item.sid == models.Inventory.sid)
+    ).filter(models.Inventory.user_id == user.user_id).scalar() or 0
+    inv_cost = float(inv_cost)
+
+    # Metrics
+    turn = (sold_qty / on_hand_qty) if on_hand_qty else 0
+    # GMROI approx: (sold_p - estimated COGS) / inv_cost. Using sold_p * 0.4 as rough GM if no line cost.
+    gmroi = (sold_p * 0.4 / inv_cost) if inv_cost else 0
+    stock_sales = (on_hand_qty / sold_qty) if sold_qty else 0
+    sell_thru = (sold_qty / (sold_qty + on_hand_qty) * 100) if (sold_qty + on_hand_qty) else 0
 
     stockout_risks = db.query(func.count(models.Inventory.id)).filter(
         models.Inventory.user_id == user.user_id,
@@ -96,12 +144,97 @@ def dashboard_summary(
     ).scalar() or 0
 
     return {
-        "total_sales": f"${total_sales:,.2f}",
-        "units_sold": int(units_sold),
+        "period": period,
+        "sold_qty": round(sold_qty, 1),
+        "sold_p": f"${sold_p:,.2f}",
+        "turn": round(turn, 2),
+        "gmroi": round(gmroi, 2),
+        "stock_sales": round(stock_sales, 2),
+        "sell_thru": f"{sell_thru:.1f}%",
         "stockout_risks": int(stockout_risks),
-        "excess_inventory": int(excess_inventory),
-        "days": days
+        "excess_inventory": int(excess_inventory)
     }
+
+@app.get("/dashboard/items")
+def dashboard_items(
+    period: str = "7d",
+    user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    from sqlalchemy import func
+    cutoff = _period_cutoff(period)
+
+    # Per-item sales in period
+    sales_by_item = db.query(
+        models.SalesLine.invn_sbs_item_sid,
+        func.coalesce(func.sum(models.SalesLine.quantity), 0).label("sold_qty"),
+        func.coalesce(func.sum(models.SalesLine.quantity * models.SalesLine.price), 0).label("sold_p")
+    ).join(
+        models.SalesDocument,
+        (models.SalesDocument.user_id == models.SalesLine.user_id) &
+        (models.SalesDocument.sid == models.SalesLine.document_sid)
+    ).filter(
+        models.SalesLine.user_id == user.user_id,
+        models.SalesDocument.created_datetime >= cutoff
+    ).group_by(models.SalesLine.invn_sbs_item_sid).all()
+
+    sales_map = {r[0]: {"sold_qty": float(r[1] or 0), "sold_p": float(r[2] or 0)} for r in sales_by_item}
+
+    # Inventory + item info
+    inv_rows = db.query(
+        models.Inventory.sid,
+        models.Inventory.qtystoresid,
+        models.Inventory.qtyqty,
+        models.Item.description1,
+        models.Item.cost,
+        models.Store.storename
+    ).outerjoin(
+        models.Item,
+        (models.Item.user_id == models.Inventory.user_id) &
+        (models.Item.sid == models.Inventory.sid)
+    ).outerjoin(
+        models.Store,
+        (models.Store.user_id == models.Inventory.user_id) &
+        (models.Store.storesid == models.Inventory.qtystoresid)
+    ).filter(
+        models.Inventory.user_id == user.user_id
+    ).limit(200).all()
+
+    results = []
+    for sid, storesid, on_hand, desc, cost, store_name in inv_rows:
+        s = sales_map.get(sid, {"sold_qty": 0, "sold_p": 0, "cogs": 0})
+        sold_qty = s["sold_qty"]
+        sold_p = s["sold_p"]
+        cogs = s["cogs"]
+        on_hand = float(on_hand or 0)
+        cost = float(cost or 0)
+        gross_margin = sold_p - cogs
+
+        turn = (sold_qty / on_hand) if on_hand else 0
+        inv_cost = on_hand * cost
+        gmroi = (gross_margin / inv_cost) if inv_cost else 0
+        stock_sales = (on_hand / sold_qty) if sold_qty else 0
+        sell_thru = (sold_qty / (sold_qty + on_hand) * 100) if (sold_qty + on_hand) else 0
+        stockout = on_hand <= 2
+        excess = on_hand >= 50
+
+        results.append({
+            "sid": sid,
+            "description": desc or sid,
+            "store_name": store_name or storesid,
+            "sold_qty": round(sold_qty, 1),
+            "sold_p": f"${sold_p:,.2f}",
+            "turn": round(turn, 2),
+            "gmroi": round(gmroi, 2),
+            "stock_sales": round(stock_sales, 2),
+            "sell_thru": f"{sell_thru:.1f}%",
+            "stockout": "Yes" if stockout else "No",
+            "excess": "Yes" if excess else "No"
+        })
+
+    # Sort by sold_qty descending
+    results.sort(key=lambda x: x["sold_qty"], reverse=True)
+    return results[:100]
 
 @app.get("/dashboard/recommendations")
 def dashboard_recommendations(user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):

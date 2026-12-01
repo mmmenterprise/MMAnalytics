@@ -14,73 +14,65 @@ document.getElementById('logout-btn').addEventListener('click', () => {
 });
 
 async function loadDashboard() {
-  const days = document.getElementById('period-select').value || 7;
+  const period = document.getElementById('period-select').value || '7d';
   try {
-    const res = await fetch(`${API_BASE}/dashboard/summary?days=${days}`, {
+    const res = await fetch(`${API_BASE}/dashboard/summary?period=${period}`, {
       headers: { 'Authorization': `Bearer ${token}` }
     });
     if (!res.ok) throw new Error('Failed to load summary');
     const data = await res.json();
 
-    document.getElementById('total-sales').textContent = data.total_sales ?? '—';
-    document.getElementById('units-sold').textContent = data.units_sold ?? '—';
+    document.getElementById('sold-qty').textContent = data.sold_qty ?? '—';
+    document.getElementById('sold-p').textContent = data.sold_p ?? '—';
+    document.getElementById('turn').textContent = data.turn ?? '—';
+    document.getElementById('gmroi').textContent = data.gmroi ?? '—';
+    document.getElementById('stock-sales').textContent = data.stock_sales ?? '—';
+    document.getElementById('sell-thru').textContent = data.sell_thru ?? '—';
     document.getElementById('stockout-risks').textContent = data.stockout_risks ?? '—';
     document.getElementById('excess-inventory').textContent = data.excess_inventory ?? '—';
-    document.getElementById('sales-label').textContent = `Total Sales (Last ${days} Days)`;
   } catch (err) {
     console.error(err);
   }
 }
 
-document.getElementById('period-select').addEventListener('change', loadDashboard);
-
-document.getElementById('review-items-btn').addEventListener('click', () => {
-  document.getElementById('recommendations-table').scrollIntoView({ behavior: 'smooth' });
+document.getElementById('period-select').addEventListener('change', () => {
+  loadDashboard();
+  loadItems();
 });
 
-async function loadRecommendations() {
-  const tbody = document.querySelector('#recommendations-table tbody');
+async function loadItems() {
+  const period = document.getElementById('period-select').value || '7d';
+  const tbody = document.querySelector('#items-table tbody');
   try {
-    const res = await fetch(`${API_BASE}/dashboard/recommendations`, {
+    const res = await fetch(`${API_BASE}/dashboard/items?period=${period}`, {
       headers: { 'Authorization': `Bearer ${token}` }
     });
-    if (!res.ok) throw new Error('Failed to load recommendations');
+    if (!res.ok) throw new Error('Failed to load items');
     const items = await res.json();
 
     if (!items.length) {
-      tbody.innerHTML = '<tr><td colspan="5" class="empty">No recommendations at this time</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="10" class="empty">No items for this period</td></tr>';
       return;
     }
 
-    tbody.innerHTML = items.map((item, idx) => `
+    tbody.innerHTML = items.map(item => `
       <tr>
         <td>${item.description || item.sid}</td>
-        <td>${item.store_name || item.storesid}</td>
-        <td>${item.on_hand}</td>
-        <td>${item.on_order ?? 0}</td>
-        <td><button class="btn-secondary btn-sm details-btn" data-idx="${idx}">Details</button></td>
+        <td>${item.store_name || ''}</td>
+        <td>${item.sold_qty}</td>
+        <td>${item.sold_p}</td>
+        <td>${item.turn}</td>
+        <td>${item.gmroi}</td>
+        <td>${item.stock_sales}</td>
+        <td>${item.sell_thru}</td>
+        <td>${item.stockout}</td>
+        <td>${item.excess}</td>
       </tr>
     `).join('');
-
-    // Store items for details lookup
-    window._recItems = items;
-
-    tbody.querySelectorAll('.details-btn').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const item = window._recItems[btn.dataset.idx];
-        alert(
-          `Item: ${item.description || item.sid}\n` +
-          `SID: ${item.sid}\n` +
-          `Store: ${item.store_name || item.storesid}\n` +
-          `On Hand: ${item.on_hand}\n` +
-          `On Order: ${item.on_order ?? 0}`
-        );
-      });
-    });
   } catch (err) {
-    tbody.innerHTML = '<tr><td colspan="5" class="empty">Unable to load recommendations</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="10" class="empty">Unable to load items</td></tr>';
   }
 }
 
 loadDashboard();
-loadRecommendations();
+loadItems();
