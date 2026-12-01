@@ -41,9 +41,20 @@ document.getElementById('period-select').addEventListener('change', () => {
   loadChart();
 });
 
-loadDashboard();
-loadItems();
-loadChart();
+document.getElementById('chart-metric').addEventListener('change', loadChart);
+document.getElementById('include-last-year').addEventListener('change', loadChart);
+
+document.getElementById('item-filter').addEventListener('input', filterItems);
+
+function filterItems() {
+  const filter = (document.getElementById('item-filter').value || '').toLowerCase();
+  const rows = document.querySelectorAll('#items-table tbody tr');
+  rows.forEach(row => {
+    if (row.querySelector('.empty')) return;
+    const text = row.textContent.toLowerCase();
+    row.style.display = text.includes(filter) ? '' : 'none';
+  });
+}
 
 async function loadItems() {
   const period = document.getElementById('period-select').value || '7d';
@@ -74,7 +85,9 @@ async function loadItems() {
         <td>${item.excess}</td>
       </tr>
     `).join('');
+    filterItems();
   } catch (err) {
+    console.error(err);
     tbody.innerHTML = '<tr><td colspan="10" class="empty">Unable to load items</td></tr>';
   }
 }
@@ -164,12 +177,6 @@ function drawSimpleChart(ctx, canvas, data) {
   }
 }
 
-document.getElementById('include-last-year').addEventListener('change', loadChart);
-
-document.getElementById('item-filter').addEventListener('input', () => {
-  const filter = document.getElementById('item-filter').value.toLowerCase();
-  document.querySelectorAll('#items-table tbody tr').forEach(row => {
-    const text = row.textContent.toLowerCase();
-    row.style.display = text.includes(filter) ? '' : 'none';
-  });
-});
+loadDashboard();
+loadItems();
+loadChart();

@@ -55,16 +55,18 @@
 
     <section class="chart-section">
       <div class="section-header">
-        <h2>Store Sales</h2>
+        <h2>Trend</h2>
         <div>
           <label style="margin-right:1rem; font-size:0.9rem;">
-            <input type="checkbox" id="include-last-year"> Include Last Year
+            <input type="checkbox" id="include-last-year"> Show Last Year
           </label>
-          <select id="period-select">
-            <option value="7d" selected>7 Days</option>
-            <option value="30d">30 Days</option>
-            <option value="mtd">MTD</option>
-            <option value="ytd">YTD</option>
+          <select id="chart-metric">
+            <option value="sold_qty">Sold Qty</option>
+            <option value="sold_p" selected>Sold P$</option>
+            <option value="turn">Turn</option>
+            <option value="gmroi">GMROI</option>
+            <option value="stock_sales">Stock/Sales</option>
+            <option value="sell_thru">Sell Thru</option>
           </select>
         </div>
       </div>
