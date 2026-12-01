@@ -194,6 +194,8 @@ def dashboard_sales_chart(
         result["last_year"] = [{"date": str(r[0]), "amount": float(r[1])} for r in last_year]
 
     return result
+
+@app.get("/dashboard/items")
 def dashboard_items(
     period: str = "7d",
     user: models.User = Depends(get_current_user),
