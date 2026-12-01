@@ -15,8 +15,9 @@ document.getElementById('logout-btn').addEventListener('click', () => {
 
 async function loadDashboard() {
   const period = document.getElementById('period-select').value || '7d';
+  const store = document.getElementById('store-select').value || 'all';
   try {
-    const res = await fetch(`${API_BASE}/dashboard/summary?period=${period}`, {
+    const res = await fetch(`${API_BASE}/dashboard/summary?period=${period}&store=${store}`, {
       headers: { 'Authorization': `Bearer ${token}` }
     });
     if (!res.ok) throw new Error('Failed to load summary');
@@ -35,7 +36,30 @@ async function loadDashboard() {
   }
 }
 
-document.getElementById('period-select').addEventListener('change', () => {
+async function loadStores() {
+  try {
+    const res = await fetch(`${API_BASE}/dashboard/stores`, {
+      headers: { 'Authorization': `Bearer ${token}` }
+    });
+    if (!res.ok) return;
+    const stores = await res.json();
+    const sel = document.getElementById('store-select');
+    stores.forEach(s => {
+      const opt = document.createElement('option');
+      opt.value = s.storesid;
+      opt.textContent = s.storecode || s.storename;
+      sel.appendChild(opt);
+    });
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+document.getElementById('store-select').addEventListener('change', () => {
+  loadDashboard();
+  loadItems();
+  loadChart();
+});
   loadDashboard();
   loadItems();
   loadChart();
@@ -58,9 +82,10 @@ function filterItems() {
 
 async function loadItems() {
   const period = document.getElementById('period-select').value || '7d';
+  const store = document.getElementById('store-select').value || 'all';
   const tbody = document.querySelector('#items-table tbody');
   try {
-    const res = await fetch(`${API_BASE}/dashboard/items?period=${period}`, {
+    const res = await fetch(`${API_BASE}/dashboard/items?period=${period}&store=${store}`, {
       headers: { 'Authorization': `Bearer ${token}` }
     });
     if (!res.ok) throw new Error('Failed to load items');
@@ -96,13 +121,14 @@ let salesChart = null;
 
 async function loadChart() {
   const period = document.getElementById('period-select').value || '30d';
+  const store = document.getElementById('store-select').value || 'all';
   const includeLastYear = document.getElementById('include-last-year').checked;
   const canvas = document.getElementById('sales-chart');
   const ctx = canvas.getContext('2d');
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 
   try {
-    const res = await fetch(`${API_BASE}/dashboard/sales-chart?period=${period}&include_last_year=${includeLastYear}`, {
+    const res = await fetch(`${API_BASE}/dashboard/sales-chart?period=${period}&include_last_year=${includeLastYear}&store=${store}`, {
       headers: { 'Authorization': `Bearer ${token}` }
     });
     if (!res.ok) {

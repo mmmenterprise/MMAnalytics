@@ -75,9 +75,17 @@ def _period_cutoff(period: str):
         return now.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
     return now - timedelta(days=7)  # default 7d
 
+@app.get("/dashboard/stores")
+def dashboard_stores(user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    stores = db.query(models.Store.storecode, models.Store.storename, models.Store.storesid).filter(
+        models.Store.user_id == user.user_id
+    ).all()
+    return [{"storecode": s[0], "storename": s[1], "storesid": s[2]} for s in stores]
+
 @app.get("/dashboard/summary")
 def dashboard_summary(
     period: str = "7d",
+    store: str = "all",
     user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -159,6 +167,7 @@ def dashboard_summary(
 def dashboard_sales_chart(
     period: str = "30d",
     include_last_year: bool = False,
+    store: str = "all",
     user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -198,6 +207,7 @@ def dashboard_sales_chart(
 @app.get("/dashboard/items")
 def dashboard_items(
     period: str = "7d",
+    store: str = "all",
     user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
