@@ -61,6 +61,12 @@ document.getElementById('store-select').addEventListener('change', () => {
   loadChart();
 });
 
+document.getElementById('period-select').addEventListener('change', () => {
+  loadDashboard();
+  loadItems();
+  loadChart();
+});
+
 document.getElementById('chart-metric').addEventListener('change', loadChart);
 document.getElementById('include-last-year').addEventListener('change', loadChart);
 
