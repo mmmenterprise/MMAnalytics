@@ -56,21 +56,25 @@
     <section class="chart-section">
       <div class="section-header">
         <h2>Store Sales</h2>
-        <select id="period-select">
-          <option value="7d" selected>7 Days</option>
-          <option value="30d">30 Days</option>
-          <option value="mtd">MTD</option>
-          <option value="ytd">YTD</option>
-        </select>
+        <div>
+          <label style="margin-right:1rem; font-size:0.9rem;">
+            <input type="checkbox" id="include-last-year"> Include Last Year
+          </label>
+          <select id="period-select">
+            <option value="7d" selected>7 Days</option>
+            <option value="30d">30 Days</option>
+            <option value="mtd">MTD</option>
+            <option value="ytd">YTD</option>
+          </select>
+        </div>
       </div>
-      <div class="chart-placeholder" id="sales-chart">
-        <p>Sales chart will appear here</p>
-      </div>
+      <canvas id="sales-chart" height="80"></canvas>
     </section>
 
     <section class="recommendations">
       <div class="section-header">
         <h2>Item Performance</h2>
+        <input type="text" id="item-filter" placeholder="Filter items…" style="padding:0.4rem 0.6rem; border:1px solid #e2e8f0; border-radius:6px; width:200px;">
       </div>
       <div style="overflow-x:auto;">
         <table id="items-table">

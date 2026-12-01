@@ -38,7 +38,12 @@ async function loadDashboard() {
 document.getElementById('period-select').addEventListener('change', () => {
   loadDashboard();
   loadItems();
+  loadChart();
 });
+
+loadDashboard();
+loadItems();
+loadChart();
 
 async function loadItems() {
   const period = document.getElementById('period-select').value || '7d';
@@ -74,5 +79,63 @@ async function loadItems() {
   }
 }
 
-loadDashboard();
-loadItems();
+let salesChart = null;
+
+async function loadChart() {
+  const period = document.getElementById('period-select').value || '30d';
+  const includeLastYear = document.getElementById('include-last-year').checked;
+  try {
+    const res = await fetch(`${API_BASE}/dashboard/sales-chart?period=${period}&include_last_year=${includeLastYear}`, {
+      headers: { 'Authorization': `Bearer ${token}` }
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+
+    const ctx = document.getElementById('sales-chart').getContext('2d');
+    if (salesChart) salesChart.destroy();
+
+    const datasets = [{
+      label: 'This Year',
+      data: data.current.map(d => d.amount),
+      borderColor: '#3b82f6',
+      tension: 0.2,
+      fill: false
+    }];
+
+    if (data.last_year) {
+      datasets.push({
+        label: 'Last Year',
+        data: data.last_year.map(d => d.amount),
+        borderColor: '#94a3b8',
+        borderDash: [5, 5],
+        tension: 0.2,
+        fill: false
+      });
+    }
+
+    salesChart = new Chart(ctx, {
+      type: 'line',
+      data: {
+        labels: data.current.map(d => d.date.slice(5)),
+        datasets
+      },
+      options: {
+        responsive: true,
+        plugins: { legend: { display: datasets.length > 1 } },
+        scales: { y: { beginAtZero: true } }
+      }
+    });
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+document.getElementById('include-last-year').addEventListener('change', loadChart);
+
+document.getElementById('item-filter').addEventListener('input', () => {
+  const filter = document.getElementById('item-filter').value.toLowerCase();
+  document.querySelectorAll('#items-table tbody tr').forEach(row => {
+    const text = row.textContent.toLowerCase();
+    row.style.display = text.includes(filter) ? '' : 'none';
+  });
+});

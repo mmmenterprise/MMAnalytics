@@ -155,7 +155,45 @@ def dashboard_summary(
         "excess_inventory": int(excess_inventory)
     }
 
-@app.get("/dashboard/items")
+@app.get("/dashboard/sales-chart")
+def dashboard_sales_chart(
+    period: str = "30d",
+    include_last_year: bool = False,
+    user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    from sqlalchemy import func
+    cutoff = _period_cutoff(period)
+    now = datetime.utcnow()
+
+    # Current period daily totals
+    current = db.query(
+        func.date(models.SalesDocument.created_datetime).label("day"),
+        func.coalesce(func.sum(models.SalesDocument.transaction_total_amt), 0)
+    ).filter(
+        models.SalesDocument.user_id == user.user_id,
+        models.SalesDocument.created_datetime >= cutoff
+    ).group_by(func.date(models.SalesDocument.created_datetime)).order_by("day").all()
+
+    result = {
+        "current": [{"date": str(r[0]), "amount": float(r[1])} for r in current]
+    }
+
+    if include_last_year:
+        # Same period last year
+        ly_cutoff = cutoff.replace(year=cutoff.year - 1)
+        ly_end = now.replace(year=now.year - 1)
+        last_year = db.query(
+            func.date(models.SalesDocument.created_datetime).label("day"),
+            func.coalesce(func.sum(models.SalesDocument.transaction_total_amt), 0)
+        ).filter(
+            models.SalesDocument.user_id == user.user_id,
+            models.SalesDocument.created_datetime >= ly_cutoff,
+            models.SalesDocument.created_datetime <= ly_end
+        ).group_by(func.date(models.SalesDocument.created_datetime)).order_by("day").all()
+        result["last_year"] = [{"date": str(r[0]), "amount": float(r[1])} for r in last_year]
+
+    return result
 def dashboard_items(
     period: str = "7d",
     user: models.User = Depends(get_current_user),
@@ -164,11 +202,12 @@ def dashboard_items(
     from sqlalchemy import func
     cutoff = _period_cutoff(period)
 
-    # Per-item sales in period
+    # Per-item sales in period (with actual cost)
     sales_by_item = db.query(
         models.SalesLine.invn_sbs_item_sid,
         func.coalesce(func.sum(models.SalesLine.quantity), 0).label("sold_qty"),
-        func.coalesce(func.sum(models.SalesLine.quantity * models.SalesLine.price), 0).label("sold_p")
+        func.coalesce(func.sum(models.SalesLine.quantity * models.SalesLine.price), 0).label("sold_p"),
+        func.coalesce(func.sum(models.SalesLine.quantity * models.SalesLine.cost), 0).label("cogs")
     ).join(
         models.SalesDocument,
         (models.SalesDocument.user_id == models.SalesLine.user_id) &
@@ -178,7 +217,7 @@ def dashboard_items(
         models.SalesDocument.created_datetime >= cutoff
     ).group_by(models.SalesLine.invn_sbs_item_sid).all()
 
-    sales_map = {r[0]: {"sold_qty": float(r[1] or 0), "sold_p": float(r[2] or 0)} for r in sales_by_item}
+    sales_map = {r[0]: {"sold_qty": float(r[1] or 0), "sold_p": float(r[2] or 0), "cogs": float(r[3] or 0)} for r in sales_by_item}
 
     # Inventory + item info
     inv_rows = db.query(
