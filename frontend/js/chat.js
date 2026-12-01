@@ -1,5 +1,4 @@
-const API_BASE = 'https://api.mmanalyticsnow.com';
-const token = localStorage.getItem('mma_token');
+// API_BASE and token already declared in dashboard.js
 
 const panel = document.getElementById('chat-panel');
 const toggle = document.getElementById('ask-ai-toggle');

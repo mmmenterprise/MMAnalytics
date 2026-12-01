@@ -84,49 +84,83 @@ let salesChart = null;
 async function loadChart() {
   const period = document.getElementById('period-select').value || '30d';
   const includeLastYear = document.getElementById('include-last-year').checked;
+  const canvas = document.getElementById('sales-chart');
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
   try {
     const res = await fetch(`${API_BASE}/dashboard/sales-chart?period=${period}&include_last_year=${includeLastYear}`, {
       headers: { 'Authorization': `Bearer ${token}` }
     });
-    if (!res.ok) return;
-    const data = await res.json();
-
-    const ctx = document.getElementById('sales-chart').getContext('2d');
-    if (salesChart) salesChart.destroy();
-
-    const datasets = [{
-      label: 'This Year',
-      data: data.current.map(d => d.amount),
-      borderColor: '#3b82f6',
-      tension: 0.2,
-      fill: false
-    }];
-
-    if (data.last_year) {
-      datasets.push({
-        label: 'Last Year',
-        data: data.last_year.map(d => d.amount),
-        borderColor: '#94a3b8',
-        borderDash: [5, 5],
-        tension: 0.2,
-        fill: false
-      });
+    if (!res.ok) {
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '14px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('Sales chart unavailable', canvas.width / 2, canvas.height / 2);
+      return;
     }
-
-    salesChart = new Chart(ctx, {
-      type: 'line',
-      data: {
-        labels: data.current.map(d => d.date.slice(5)),
-        datasets
-      },
-      options: {
-        responsive: true,
-        plugins: { legend: { display: datasets.length > 1 } },
-        scales: { y: { beginAtZero: true } }
-      }
-    });
+    const data = await res.json();
+    drawSimpleChart(ctx, canvas, data);
   } catch (err) {
     console.error(err);
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '14px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('Unable to load chart', canvas.width / 2, canvas.height / 2);
+  }
+}
+
+function drawSimpleChart(ctx, canvas, data) {
+  const w = canvas.width;
+  const h = canvas.height;
+  const pad = 40;
+  const points = data.current || [];
+  if (!points.length) {
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '14px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('No sales data for this period', w / 2, h / 2);
+    return;
+  }
+
+  const amounts = points.map(p => p.amount);
+  const maxAmt = Math.max(...amounts, 1);
+  const stepX = (w - pad * 2) / Math.max(points.length - 1, 1);
+
+  // Grid line
+  ctx.strokeStyle = '#e2e8f0';
+  ctx.beginPath();
+  ctx.moveTo(pad, h - pad);
+  ctx.lineTo(w - pad, h - pad);
+  ctx.stroke();
+
+  // This year line
+  ctx.strokeStyle = '#3b82f6';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  points.forEach((p, i) => {
+    const x = pad + i * stepX;
+    const y = h - pad - (p.amount / maxAmt) * (h - pad * 2);
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+
+  // Last year if present
+  if (data.last_year && data.last_year.length) {
+    const ly = data.last_year;
+    const lyStep = (w - pad * 2) / Math.max(ly.length - 1, 1);
+    ctx.strokeStyle = '#94a3b8';
+    ctx.setLineDash([5, 5]);
+    ctx.beginPath();
+    ly.forEach((p, i) => {
+      const x = pad + i * lyStep;
+      const y = h - pad - (p.amount / maxAmt) * (h - pad * 2);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.setLineDash([]);
   }
 }
 
