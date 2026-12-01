@@ -60,10 +60,6 @@ document.getElementById('store-select').addEventListener('change', () => {
   loadItems();
   loadChart();
 });
-  loadDashboard();
-  loadItems();
-  loadChart();
-});
 
 document.getElementById('chart-metric').addEventListener('change', loadChart);
 document.getElementById('include-last-year').addEventListener('change', loadChart);
