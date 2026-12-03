@@ -80,6 +80,42 @@ class Inventory(Base):
     qtysbssid = Column(String(30), index=True)    # subsidiary SID
     qtyqty = Column(Numeric(12, 2))
 
+class Adjustment(Base):
+    __tablename__ = "adjustments"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(String(50), index=True)
+    doc_sid = Column(String(30), index=True)      # adjustment document sid (not unique)
+    itemsid = Column(String(30), index=True)      # item sid
+    storesid = Column(String(30), index=True)
+    sbssid = Column(String(30), index=True)
+    deltaqty = Column(Numeric(12, 2))             # quantity CHANGE (+ or -)
+    cost = Column(Numeric(14, 4))
+    adjdate = Column(DateTime)
+
+class Transfer(Base):
+    __tablename__ = "transfers"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(String(50), index=True)
+    doc_sid = Column(String(30), index=True)      # transfer document sid (not unique)
+    itemsid = Column(String(30), index=True)      # item sid
+    storesid = Column(String(30), index=True)     # store transferring out
+    sbssid = Column(String(30), index=True)
+    qty = Column(Numeric(12, 2))
+    cost = Column(Numeric(14, 4))
+    transdate = Column(DateTime)
+
+class Receiving(Base):
+    __tablename__ = "receiving"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(String(50), index=True)
+    doc_sid = Column(String(30), index=True)      # receiving document sid (not unique)
+    itemsid = Column(String(30), index=True)      # item sid
+    storesid = Column(String(30), index=True)
+    sbssid = Column(String(30), index=True)
+    qty = Column(Numeric(12, 2))
+    cost = Column(Numeric(14, 4))
+    recvdate = Column(DateTime)
+
 class OpenPO(Base):
     __tablename__ = "open_pos"
     id = Column(Integer, primary_key=True)

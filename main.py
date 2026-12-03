@@ -136,8 +136,7 @@ def dashboard_summary(
 
     # Metrics
     turn = (sold_qty / on_hand_qty) if on_hand_qty else 0
-    # GMROI approx: (sold_p - estimated COGS) / inv_cost. Using sold_p * 0.4 as rough GM if no line cost.
-    gmroi = (sold_p * 0.4 / inv_cost) if inv_cost else 0
+    gmroi = (gross_margin / inv_cost) if inv_cost else 0
     stock_sales = (on_hand_qty / sold_qty) if sold_qty else 0
     sell_thru = (sold_qty / (sold_qty + on_hand_qty) * 100) if (sold_qty + on_hand_qty) else 0
 
@@ -166,6 +165,7 @@ def dashboard_summary(
 @app.get("/dashboard/sales-chart")
 def dashboard_sales_chart(
     period: str = "30d",
+    metric: str = "sold_p",
     include_last_year: bool = False,
     store: str = "all",
     user: models.User = Depends(get_current_user),
@@ -175,32 +175,37 @@ def dashboard_sales_chart(
     cutoff = _period_cutoff(period)
     now = datetime.utcnow()
 
-    # Current period daily totals
+    # Choose the aggregate based on metric
+    if metric == "sold_qty":
+        agg = func.coalesce(func.sum(models.SalesDocument.sold_qty), 0)
+    else:
+        agg = func.coalesce(func.sum(models.SalesDocument.transaction_total_amt), 0)
+
     current = db.query(
         func.date(models.SalesDocument.created_datetime).label("day"),
-        func.coalesce(func.sum(models.SalesDocument.transaction_total_amt), 0)
+        agg
     ).filter(
         models.SalesDocument.user_id == user.user_id,
         models.SalesDocument.created_datetime >= cutoff
     ).group_by(func.date(models.SalesDocument.created_datetime)).order_by("day").all()
 
     result = {
-        "current": [{"date": str(r[0]), "amount": float(r[1])} for r in current]
+        "metric": metric,
+        "current": [{"date": str(r[0]), "value": float(r[1])} for r in current]
     }
 
     if include_last_year:
-        # Same period last year
         ly_cutoff = cutoff.replace(year=cutoff.year - 1)
         ly_end = now.replace(year=now.year - 1)
         last_year = db.query(
             func.date(models.SalesDocument.created_datetime).label("day"),
-            func.coalesce(func.sum(models.SalesDocument.transaction_total_amt), 0)
+            agg
         ).filter(
             models.SalesDocument.user_id == user.user_id,
             models.SalesDocument.created_datetime >= ly_cutoff,
             models.SalesDocument.created_datetime <= ly_end
         ).group_by(func.date(models.SalesDocument.created_datetime)).order_by("day").all()
-        result["last_year"] = [{"date": str(r[0]), "amount": float(r[1])} for r in last_year]
+        result["last_year"] = [{"date": str(r[0]), "value": float(r[1])} for r in last_year]
 
     return result
 
@@ -404,6 +409,12 @@ def upload(
         _handle_open_pos(payload, user, db)
     elif upload_type == "sales":
         _handle_sales(payload, user, db)
+    elif upload_type == "receiving":
+        _handle_receiving(payload, user, db)
+    elif upload_type == "transfers":
+        _handle_transfers(payload, user, db)
+    elif upload_type == "adjustments":
+        _handle_adjustments(payload, user, db)
     elif upload_type == "logins":
         _handle_logins(payload, user, db)
     else:
@@ -554,6 +565,63 @@ def _handle_sales(payload, user, db):
                 upc=line.get("upc"),
                 alu=line.get("alu")
             ))
+
+def _handle_adjustments(payload, user, db):
+    for row in payload.data or []:
+        adjdate = None
+        if row.get("adjdate"):
+            try:
+                adjdate = datetime.fromisoformat(row["adjdate"].replace("Z", "+00:00"))
+            except Exception:
+                pass
+        db.add(models.Adjustment(
+            user_id=user.user_id,
+            doc_sid=row.get("sid"),
+            itemsid=row.get("itemsid"),
+            storesid=row.get("storesid"),
+            sbssid=row.get("sbssid"),
+            deltaqty=_to_decimal(row.get("deltaqty")),
+            cost=_to_decimal(row.get("cost")),
+            adjdate=adjdate
+        ))
+
+def _handle_transfers(payload, user, db):
+    for row in payload.data or []:
+        transdate = None
+        if row.get("transdate"):
+            try:
+                transdate = datetime.fromisoformat(row["transdate"].replace("Z", "+00:00"))
+            except Exception:
+                pass
+        db.add(models.Transfer(
+            user_id=user.user_id,
+            doc_sid=row.get("sid"),
+            itemsid=row.get("itemsid"),
+            storesid=row.get("storesid"),
+            sbssid=row.get("sbssid"),
+            qty=_to_decimal(row.get("qty")),
+            cost=_to_decimal(row.get("cost")),
+            transdate=transdate
+        ))
+
+def _handle_receiving(payload, user, db):
+    for row in payload.data or []:
+        recvdate = None
+        if row.get("recvdate"):
+            try:
+                recvdate = datetime.fromisoformat(row["recvdate"].replace("Z", "+00:00"))
+            except Exception:
+                pass
+        db.add(models.Receiving(
+            user_id=user.user_id,
+            doc_sid=row.get("sid"),
+            itemsid=row.get("itemsid"),
+            storesid=row.get("storesid"),
+            sbssid=row.get("sbssid"),
+            qty=_to_decimal(row.get("qty")),
+            cost=_to_decimal(row.get("cost")),
+            recvdate=recvdate
+        ))
 
 def _handle_logins(payload, user, db):
     # claudeKey / claudeModel live on the payload itself
