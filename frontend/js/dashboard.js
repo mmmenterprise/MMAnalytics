@@ -123,6 +123,7 @@ let salesChart = null;
 
 async function loadChart() {
   const period = document.getElementById('period-select').value || '30d';
+  const metric = document.getElementById('chart-metric').value || 'sold_p';
   const store = document.getElementById('store-select').value || 'all';
   const includeLastYear = document.getElementById('include-last-year').checked;
   const canvas = document.getElementById('sales-chart');
@@ -130,73 +131,108 @@ async function loadChart() {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 
   try {
-    const res = await fetch(`${API_BASE}/dashboard/sales-chart?period=${period}&include_last_year=${includeLastYear}&store=${store}`, {
+    const res = await fetch(`${API_BASE}/dashboard/sales-chart?period=${period}&metric=${metric}&include_last_year=${includeLastYear}&store=${store}`, {
       headers: { 'Authorization': `Bearer ${token}` }
     });
     if (!res.ok) {
       ctx.fillStyle = '#94a3b8';
       ctx.font = '14px sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillText('Sales chart unavailable', canvas.width / 2, canvas.height / 2);
+      ctx.fillText('Chart unavailable', canvas.width / 2, canvas.height / 2);
       return;
     }
     const data = await res.json();
-    drawSimpleChart(ctx, canvas, data);
+    drawChart(ctx, canvas, data, metric);
   } catch (err) {
     console.error(err);
-    ctx.fillStyle = '#94a3b8';
-    ctx.font = '14px sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('Unable to load chart', canvas.width / 2, canvas.height / 2);
   }
 }
 
-function drawSimpleChart(ctx, canvas, data) {
+function drawChart(ctx, canvas, data, metric) {
+  // Size canvas to container
+  const container = canvas.parentElement;
+  canvas.width = container.clientWidth - 40;
+  canvas.height = 200;
+
   const w = canvas.width;
   const h = canvas.height;
-  const pad = 40;
+  const padL = 60, padR = 20, padT = 20, padB = 40;
   const points = data.current || [];
   if (!points.length) {
     ctx.fillStyle = '#94a3b8';
     ctx.font = '14px sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('No sales data for this period', w / 2, h / 2);
+    ctx.fillText('No data for this period', w / 2, h / 2);
     return;
   }
 
-  const amounts = points.map(p => p.amount);
-  const maxAmt = Math.max(...amounts, 1);
-  const stepX = (w - pad * 2) / Math.max(points.length - 1, 1);
+  const values = points.map(p => p.value || 0);
+  const maxVal = Math.max(...values, 1);
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+  const stepX = plotW / Math.max(points.length - 1, 1);
 
-  // Grid line
-  ctx.strokeStyle = '#e2e8f0';
-  ctx.beginPath();
-  ctx.moveTo(pad, h - pad);
-  ctx.lineTo(w - pad, h - pad);
-  ctx.stroke();
+  // Y axis labels and grid
+  ctx.fillStyle = '#64748b';
+  ctx.font = '11px sans-serif';
+  ctx.textAlign = 'right';
+  for (let i = 0; i <= 4; i++) {
+    const val = (maxVal / 4) * i;
+    const y = padT + plotH - (val / maxVal) * plotH;
+    const label = metric === 'sold_p' ? '$' + val.toFixed(0) : val.toFixed(1);
+    ctx.fillText(label, padL - 8, y + 4);
+    ctx.strokeStyle = '#e2e8f0';
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(w - padR, y);
+    ctx.stroke();
+  }
 
-  // This year line
+  // X axis labels
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#64748b';
+  const labelIndices = [0, Math.floor(points.length / 2), points.length - 1];
+  labelIndices.forEach(i => {
+    if (points[i]) {
+      const x = padL + i * stepX;
+      ctx.fillText(points[i].date.slice(5), x, h - 10);
+    }
+  });
+
+  // Line
   ctx.strokeStyle = '#3b82f6';
   ctx.lineWidth = 2;
   ctx.beginPath();
   points.forEach((p, i) => {
-    const x = pad + i * stepX;
-    const y = h - pad - (p.amount / maxAmt) * (h - pad * 2);
+    const x = padL + i * stepX;
+    const y = padT + plotH - ((p.value || 0) / maxVal) * plotH;
     if (i === 0) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
   });
   ctx.stroke();
 
-  // Last year if present
+  // Dots for non-zero points (makes sparse data visible)
+  ctx.fillStyle = '#3b82f6';
+  points.forEach((p, i) => {
+    if (p.value > 0) {
+      const x = padL + i * stepX;
+      const y = padT + plotH - (p.value / maxVal) * plotH;
+      ctx.beginPath();
+      ctx.arc(x, y, 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  });
+
+  // Last year
   if (data.last_year && data.last_year.length) {
     const ly = data.last_year;
-    const lyStep = (w - pad * 2) / Math.max(ly.length - 1, 1);
+    const lyStep = plotW / Math.max(ly.length - 1, 1);
     ctx.strokeStyle = '#94a3b8';
-    ctx.setLineDash([5, 5]);
+    ctx.setLineDash([4, 4]);
     ctx.beginPath();
     ly.forEach((p, i) => {
-      const x = pad + i * lyStep;
-      const y = h - pad - (p.amount / maxAmt) * (h - pad * 2);
+      const x = padL + i * lyStep;
+      const y = padT + plotH - ((p.value || 0) / maxVal) * plotH;
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     });
