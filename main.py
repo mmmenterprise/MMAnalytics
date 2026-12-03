@@ -173,45 +173,34 @@ def dashboard_sales_chart(
 ):
     from sqlalchemy import func
     cutoff = _period_cutoff(period)
-    now = datetime.utcnow()
 
-    # For simple metrics, just sum daily
-    if metric in ("sold_qty", "sold_p"):
-        if metric == "sold_qty":
-            agg = func.coalesce(func.sum(models.SalesDocument.sold_qty), 0)
-        else:
-            agg = func.coalesce(func.sum(models.SalesDocument.transaction_total_amt), 0)
+    try:
+        if metric in ("sold_qty", "sold_p"):
+            if metric == "sold_qty":
+                agg = func.coalesce(func.sum(models.SalesDocument.sold_qty), 0)
+            else:
+                agg = func.coalesce(func.sum(models.SalesDocument.transaction_total_amt), 0)
 
-        current = db.query(
-            func.date(models.SalesDocument.created_datetime).label("day"),
-            agg
-        ).filter(
-            models.SalesDocument.user_id == user.user_id,
-            models.SalesDocument.created_datetime >= cutoff
-        ).group_by(func.date(models.SalesDocument.created_datetime)).order_by("day").all()
-
-        result = {
-            "metric": metric,
-            "current": [{"date": str(r[0]), "value": float(r[1])} for r in current]
-        }
-
-        if include_last_year:
-            ly_cutoff = cutoff.replace(year=cutoff.year - 1)
-            ly_end = now.replace(year=now.year - 1)
-            last_year = db.query(
+            current = db.query(
                 func.date(models.SalesDocument.created_datetime).label("day"),
                 agg
             ).filter(
                 models.SalesDocument.user_id == user.user_id,
-                models.SalesDocument.created_datetime >= ly_cutoff,
-                models.SalesDocument.created_datetime <= ly_end
+                models.SalesDocument.created_datetime >= cutoff
             ).group_by(func.date(models.SalesDocument.created_datetime)).order_by("day").all()
-            result["last_year"] = [{"date": str(r[0]), "value": float(r[1])} for r in last_year]
 
-        return result
+            return {
+                "metric": metric,
+                "current": [{"date": str(r[0]), "value": float(r[1])} for r in current]
+            }
 
-    # For inventory-based metrics, calculate historical on-hand
-    # Get current on-hand total
+        # Inventory-based metrics
+        return _calc_inventory_metrics(metric, cutoff, user, db)
+    except Exception as e:
+        return {"metric": metric, "current": [], "error": str(e)}
+
+def _calc_inventory_metrics(metric, cutoff, user, db):
+    from sqlalchemy import func
     current_oh = db.query(func.coalesce(func.sum(models.Inventory.qtyqty), 0)).filter(
         models.Inventory.user_id == user.user_id
     ).scalar() or 0
