@@ -296,20 +296,25 @@ def dashboard_sales_chart(
     # Calculate the requested metric per day
     points = []
     for d in all_dates:
-        sold = sales_by_day.get(d, 0)
+        s = sales_by_day.get(d, {"qty": 0, "amt": 0})
+        sold_qty = s["qty"]
+        sold_amt = s["amt"]
+        cogs = cogs_by_day.get(d, 0)
         onhand = daily_oh.get(d, current_oh)
+        gm = sold_amt - cogs
+        inv_cost = onhand * avg_cost
+
         if metric == "turn":
-            val = (sold / onhand) if onhand else 0
+            val = (sold_qty / onhand) if onhand else 0
         elif metric == "stock_sales":
-            val = (onhand / sold) if sold else 0
+            val = (onhand / sold_qty) if sold_qty else 0
         elif metric == "sell_thru":
-            val = (sold / (sold + onhand) * 100) if (sold + onhand) else 0
+            val = (sold_qty / (sold_qty + onhand) * 100) if (sold_qty + onhand) else 0
         elif metric == "gmroi":
-            # Simplified: use sold * 0.4 as rough GM / (onhand * avg cost)
-            val = 0  # needs cost data for accuracy
+            val = (gm / inv_cost) if inv_cost else 0
         else:
-            val = sold
-        points.append({"date": d, "value": round(val, 2)})
+            val = sold_qty
+        points.append({"date": d, "value": round(val, 4)})
 
     return {"metric": metric, "current": points}
 
