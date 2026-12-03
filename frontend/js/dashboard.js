@@ -130,6 +130,17 @@ async function loadChart() {
   const ctx = canvas.getContext('2d');
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 
+  // Update title
+  const titles = {
+    sold_qty: 'Sold Qty',
+    sold_p: 'Sold P$',
+    turn: 'Turn',
+    gmroi: 'GMROI',
+    stock_sales: 'Stock/Sales',
+    sell_thru: 'Sell Thru'
+  };
+  document.getElementById('chart-title').textContent = titles[metric] || 'Sales';
+
   try {
     const res = await fetch(`${API_BASE}/dashboard/sales-chart?period=${period}&metric=${metric}&include_last_year=${includeLastYear}&store=${store}`, {
       headers: { 'Authorization': `Bearer ${token}` }
