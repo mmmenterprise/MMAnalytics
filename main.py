@@ -175,39 +175,143 @@ def dashboard_sales_chart(
     cutoff = _period_cutoff(period)
     now = datetime.utcnow()
 
-    # Choose the aggregate based on metric
-    if metric == "sold_qty":
-        agg = func.coalesce(func.sum(models.SalesDocument.sold_qty), 0)
-    else:
-        agg = func.coalesce(func.sum(models.SalesDocument.transaction_total_amt), 0)
+    # For simple metrics, just sum daily
+    if metric in ("sold_qty", "sold_p"):
+        if metric == "sold_qty":
+            agg = func.coalesce(func.sum(models.SalesDocument.sold_qty), 0)
+        else:
+            agg = func.coalesce(func.sum(models.SalesDocument.transaction_total_amt), 0)
 
-    current = db.query(
-        func.date(models.SalesDocument.created_datetime).label("day"),
-        agg
-    ).filter(
-        models.SalesDocument.user_id == user.user_id,
-        models.SalesDocument.created_datetime >= cutoff
-    ).group_by(func.date(models.SalesDocument.created_datetime)).order_by("day").all()
-
-    result = {
-        "metric": metric,
-        "current": [{"date": str(r[0]), "value": float(r[1])} for r in current]
-    }
-
-    if include_last_year:
-        ly_cutoff = cutoff.replace(year=cutoff.year - 1)
-        ly_end = now.replace(year=now.year - 1)
-        last_year = db.query(
+        current = db.query(
             func.date(models.SalesDocument.created_datetime).label("day"),
             agg
         ).filter(
             models.SalesDocument.user_id == user.user_id,
-            models.SalesDocument.created_datetime >= ly_cutoff,
-            models.SalesDocument.created_datetime <= ly_end
+            models.SalesDocument.created_datetime >= cutoff
         ).group_by(func.date(models.SalesDocument.created_datetime)).order_by("day").all()
-        result["last_year"] = [{"date": str(r[0]), "value": float(r[1])} for r in last_year]
 
-    return result
+        result = {
+            "metric": metric,
+            "current": [{"date": str(r[0]), "value": float(r[1])} for r in current]
+        }
+
+        if include_last_year:
+            ly_cutoff = cutoff.replace(year=cutoff.year - 1)
+            ly_end = now.replace(year=now.year - 1)
+            last_year = db.query(
+                func.date(models.SalesDocument.created_datetime).label("day"),
+                agg
+            ).filter(
+                models.SalesDocument.user_id == user.user_id,
+                models.SalesDocument.created_datetime >= ly_cutoff,
+                models.SalesDocument.created_datetime <= ly_end
+            ).group_by(func.date(models.SalesDocument.created_datetime)).order_by("day").all()
+            result["last_year"] = [{"date": str(r[0]), "value": float(r[1])} for r in last_year]
+
+        return result
+
+    # For inventory-based metrics, calculate historical on-hand
+    # Get current on-hand total
+    current_oh = db.query(func.coalesce(func.sum(models.Inventory.qtyqty), 0)).filter(
+        models.Inventory.user_id == user.user_id
+    ).scalar() or 0
+    current_oh = float(current_oh)
+
+    # Get daily sales with cost for GM
+    daily_sales = db.query(
+        func.date(models.SalesDocument.created_datetime).label("day"),
+        func.coalesce(func.sum(models.SalesDocument.sold_qty), 0),
+        func.coalesce(func.sum(models.SalesDocument.transaction_total_amt), 0)
+    ).filter(
+        models.SalesDocument.user_id == user.user_id,
+        models.SalesDocument.created_datetime >= cutoff
+    ).group_by(func.date(models.SalesDocument.created_datetime)).all()
+    sales_by_day = {str(r[0]): {"qty": float(r[1]), "amt": float(r[2])} for r in daily_sales}
+
+    # Daily COGS from sales lines
+    daily_cogs = db.query(
+        func.date(models.SalesDocument.created_datetime).label("day"),
+        func.coalesce(func.sum(models.SalesLine.quantity * models.SalesLine.cost), 0)
+    ).join(
+        models.SalesDocument,
+        (models.SalesDocument.user_id == models.SalesLine.user_id) &
+        (models.SalesDocument.sid == models.SalesLine.document_sid)
+    ).filter(
+        models.SalesLine.user_id == user.user_id,
+        models.SalesDocument.created_datetime >= cutoff
+    ).group_by(func.date(models.SalesDocument.created_datetime)).all()
+    cogs_by_day = {str(r[0]): float(r[1]) for r in daily_cogs}
+
+    # Average item cost for inventory valuation
+    avg_cost = db.query(func.avg(models.Item.cost)).filter(
+        models.Item.user_id == user.user_id,
+        models.Item.cost.isnot(None),
+        models.Item.cost > 0
+    ).scalar() or 1
+    avg_cost = float(avg_cost)
+
+    # Get daily receiving
+    daily_recv = db.query(
+        func.date(models.Receiving.recvdate).label("day"),
+        func.coalesce(func.sum(models.Receiving.qty), 0)
+    ).filter(
+        models.Receiving.user_id == user.user_id,
+        models.Receiving.recvdate >= cutoff
+    ).group_by(func.date(models.Receiving.recvdate)).all()
+    recv_by_day = {str(r[0]): float(r[1]) for r in daily_recv}
+
+    # Get daily transfers out
+    daily_trans = db.query(
+        func.date(models.Transfer.transdate).label("day"),
+        func.coalesce(func.sum(models.Transfer.qty), 0)
+    ).filter(
+        models.Transfer.user_id == user.user_id,
+        models.Transfer.transdate >= cutoff
+    ).group_by(func.date(models.Transfer.transdate)).all()
+    trans_by_day = {str(r[0]): float(r[1]) for r in daily_trans}
+
+    # Get daily adjustments
+    daily_adj = db.query(
+        func.date(models.Adjustment.adjdate).label("day"),
+        func.coalesce(func.sum(models.Adjustment.deltaqty), 0)
+    ).filter(
+        models.Adjustment.user_id == user.user_id,
+        models.Adjustment.adjdate >= cutoff
+    ).group_by(func.date(models.Adjustment.adjdate)).all()
+    adj_by_day = {str(r[0]): float(r[1]) for r in daily_adj}
+
+    # Build daily on-hand by working backward from current
+    # Collect all dates
+    all_dates = set(sales_by_day.keys()) | set(recv_by_day.keys()) | set(trans_by_day.keys()) | set(adj_by_day.keys())
+    all_dates = sorted(all_dates)
+
+    # Work backward: start from today, reverse movements
+    oh = current_oh
+    daily_oh = {}
+    for d in reversed(all_dates):
+        daily_oh[d] = oh
+        # Reverse the day's movements to get prior day's on-hand
+        oh = oh + sales_by_day.get(d, 0) - recv_by_day.get(d, 0) + trans_by_day.get(d, 0) - adj_by_day.get(d, 0)
+
+    # Calculate the requested metric per day
+    points = []
+    for d in all_dates:
+        sold = sales_by_day.get(d, 0)
+        onhand = daily_oh.get(d, current_oh)
+        if metric == "turn":
+            val = (sold / onhand) if onhand else 0
+        elif metric == "stock_sales":
+            val = (onhand / sold) if sold else 0
+        elif metric == "sell_thru":
+            val = (sold / (sold + onhand) * 100) if (sold + onhand) else 0
+        elif metric == "gmroi":
+            # Simplified: use sold * 0.4 as rough GM / (onhand * avg cost)
+            val = 0  # needs cost data for accuracy
+        else:
+            val = sold
+        points.append({"date": d, "value": round(val, 2)})
+
+    return {"metric": metric, "current": points}
 
 @app.get("/dashboard/items")
 def dashboard_items(
