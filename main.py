@@ -584,6 +584,27 @@ def _execute_tool(name, inputs, user, db):
             q = q.filter(date_col <= filters["end_date"])
 
     # Group by if requested
+    if group_by == "item" and table == "sales_lines":
+        q = db.query(
+            models.Item.description1,
+            func.sum(models.SalesLine.quantity).label("qty"),
+            func.sum(models.SalesLine.quantity * models.SalesLine.price).label("amount")
+        ).join(
+            models.SalesDocument,
+            (models.SalesDocument.user_id == models.SalesLine.user_id) &
+            (models.SalesDocument.sid == models.SalesLine.document_sid)
+        ).outerjoin(
+            models.Item,
+            (models.Item.user_id == models.SalesLine.user_id) &
+            (models.Item.sid == models.SalesLine.invn_sbs_item_sid)
+        ).filter(models.SalesLine.user_id == user.user_id)
+        if filters.get("start_date"):
+            q = q.filter(models.SalesDocument.created_datetime >= filters["start_date"])
+        if filters.get("end_date"):
+            q = q.filter(models.SalesDocument.created_datetime <= filters["end_date"])
+        rows = q.group_by(models.Item.description1).order_by(func.sum(models.SalesLine.quantity).desc()).limit(limit).all()
+        return [{"item": r[0] or "Unknown", "qty": float(r[1] or 0), "amount": float(r[2] or 0)} for r in rows]
+
     if group_by == "date" and date_col is not None:
         if table == "sales_documents":
             q = db.query(
