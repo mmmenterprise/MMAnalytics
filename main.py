@@ -442,10 +442,50 @@ class AskRequest(BaseModel):
 
 @app.post("/ask")
 def ask_ai(payload: AskRequest, user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
-    # Placeholder response. Later this will call Claude with the user's key and data context.
-    return {
-        "answer": f"You asked: “{payload.question}”. AI responses will appear here once Claude integration is connected."
-    }
+    if not user.claude_key_encrypted:
+        return {"answer": "No Claude API key configured. Upload data with a claudeKey to enable AI."}
+
+    try:
+        import httpx
+        claude_key = security.decrypt_claude_key(user.claude_key_encrypted)
+        model = user.claude_model or "claude-sonnet-4-20250514"
+
+        # Build a simple context with summary stats
+        from sqlalchemy import func
+        sold_qty = db.query(func.coalesce(func.sum(models.SalesDocument.sold_qty), 0)).filter(
+            models.SalesDocument.user_id == user.user_id
+        ).scalar() or 0
+        sold_p = db.query(func.coalesce(func.sum(models.SalesDocument.transaction_total_amt), 0)).filter(
+            models.SalesDocument.user_id == user.user_id
+        ).scalar() or 0
+        on_hand = db.query(func.coalesce(func.sum(models.Inventory.qtyqty), 0)).filter(
+            models.Inventory.user_id == user.user_id
+        ).scalar() or 0
+
+        context = f"Retail data summary: Total sold qty: {sold_qty}, Total sold $: {sold_p}, Current on-hand: {on_hand}."
+
+        resp = httpx.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={
+                "x-api-key": claude_key,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json"
+            },
+            json={
+                "model": model,
+                "max_tokens": 1024,
+                "messages": [
+                    {"role": "user", "content": f"{context}\n\nQuestion: {payload.question}"}
+                ]
+            },
+            timeout=30
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        answer = data.get("content", [{}])[0].get("text", "No response from Claude.")
+        return {"answer": answer}
+    except Exception as e:
+        return {"answer": f"Error calling Claude: {str(e)}"}
 
 # ---------------------------------------------------------------------------
 # Onboarding
