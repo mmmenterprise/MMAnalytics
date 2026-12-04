@@ -530,6 +530,7 @@ Use filters for date ranges (start_date, end_date). Use group_by for aggregation
         )
         resp.raise_for_status()
         data = resp.json()
+        print(f"Claude response: {data}")  # Debug
 
         # If Claude wants to use a tool, execute it
         if data.get("stop_reason") == "tool_use":
@@ -537,7 +538,9 @@ Use filters for date ranges (start_date, end_date). Use group_by for aggregation
             if tool_use:
                 tool_name = tool_use["name"]
                 tool_input = tool_use.get("input", {})
+                print(f"Tool call: {tool_name} with {tool_input}")  # Debug
                 tool_result = _execute_tool(tool_name, tool_input, user, db)
+                print(f"Tool result: {tool_result}")  # Debug
 
                 # Send tool result back to Claude
                 resp2 = httpx.post(
