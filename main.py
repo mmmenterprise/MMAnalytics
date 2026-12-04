@@ -450,20 +450,34 @@ def ask_ai(payload: AskRequest, user: models.User = Depends(get_current_user), d
         claude_key = security.decrypt_claude_key(user.claude_key_encrypted)
         model = user.claude_model or "claude-sonnet-4-20250514"
 
-        # Build a simple context with summary stats
-        from sqlalchemy import func
-        sold_qty = db.query(func.coalesce(func.sum(models.SalesDocument.sold_qty), 0)).filter(
-            models.SalesDocument.user_id == user.user_id
-        ).scalar() or 0
-        sold_p = db.query(func.coalesce(func.sum(models.SalesDocument.transaction_total_amt), 0)).filter(
-            models.SalesDocument.user_id == user.user_id
-        ).scalar() or 0
-        on_hand = db.query(func.coalesce(func.sum(models.Inventory.qtyqty), 0)).filter(
-            models.Inventory.user_id == user.user_id
-        ).scalar() or 0
+        # Define tools Claude can use to query the database
+        tools = [
+            {
+                "name": "query_sales",
+                "description": "Query sales data. Returns daily totals or filtered results.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "start_date": {"type": "string", "description": "Start date YYYY-MM-DD"},
+                        "end_date": {"type": "string", "description": "End date YYYY-MM-DD"},
+                        "store": {"type": "string", "description": "Store code or 'all'"}
+                    }
+                }
+            },
+            {
+                "name": "query_inventory",
+                "description": "Query current inventory levels.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "item": {"type": "string", "description": "Item description or SID"},
+                        "store": {"type": "string", "description": "Store code or 'all'"}
+                    }
+                }
+            }
+        ]
 
-        context = f"Retail data summary: Total sold qty: {sold_qty}, Total sold $: {sold_p}, Current on-hand: {on_hand}."
-
+        # First call to Claude
         resp = httpx.post(
             "https://api.anthropic.com/v1/messages",
             headers={
@@ -474,18 +488,152 @@ def ask_ai(payload: AskRequest, user: models.User = Depends(get_current_user), d
             json={
                 "model": model,
                 "max_tokens": 1024,
+                "tools": tools,
                 "messages": [
-                    {"role": "user", "content": f"{context}\n\nQuestion: {payload.question}"}
+                    {"role": "user", "content": payload.question}
                 ]
             },
             timeout=30
         )
         resp.raise_for_status()
         data = resp.json()
-        answer = data.get("content", [{}])[0].get("text", "No response from Claude.")
-        return {"answer": answer}
+
+        # If Claude wants to use a tool, execute it
+        if data.get("stop_reason") == "tool_use":
+            tool_use = next((c for c in data.get("content", []) if c.get("type") == "tool_use"), None)
+            if tool_use:
+                tool_name = tool_use["name"]
+                tool_input = tool_use.get("input", {})
+                tool_result = _execute_tool(tool_name, tool_input, user, db)
+
+                # Send tool result back to Claude
+                resp2 = httpx.post(
+                    "https://api.anthropic.com/v1/messages",
+                    headers={
+                        "x-api-key": claude_key,
+                        "anthropic-version": "2023-06-01",
+                        "content-type": "application/json"
+                    },
+                    json={
+                        "model": model,
+                        "max_tokens": 1024,
+                        "tools": tools,
+                        "messages": [
+                            {"role": "user", "content": payload.question},
+                            {"role": "assistant", "content": data["content"]},
+                            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_use["id"], "content": str(tool_result)}]}
+                        ]
+                    },
+                    timeout=30
+                )
+                resp2.raise_for_status()
+                data = resp2.json()
+
+        answer = ""
+        for block in data.get("content", []):
+            if block.get("type") == "text":
+                answer += block.get("text", "")
+        return {"answer": answer or "No response from Claude."}
     except Exception as e:
         return {"answer": f"Error calling Claude: {str(e)}"}
+
+def _execute_tool(name, inputs, user, db):
+    from sqlalchemy import func
+    if name == "query_sales":
+        start = inputs.get("start_date")
+        end = inputs.get("end_date")
+        q = db.query(
+            func.date(models.SalesDocument.created_datetime).label("day"),
+            func.sum(models.SalesDocument.sold_qty),
+            func.sum(models.SalesDocument.transaction_total_amt)
+        ).filter(models.SalesDocument.user_id == user.user_id)
+        if start:
+            q = q.filter(models.SalesDocument.created_datetime >= start)
+        if end:
+            q = q.filter(models.SalesDocument.created_datetime <= end)
+        rows = q.group_by(func.date(models.SalesDocument.created_datetime)).all()
+        return [{"date": str(r[0]), "qty": float(r[1] or 0), "amount": float(r[2] or 0)} for r in rows]
+
+    elif name == "query_inventory":
+        q = db.query(
+            models.Item.description1,
+            models.Inventory.qtyqty,
+            models.Store.storecode
+        ).outerjoin(models.Item, (models.Item.user_id == models.Inventory.user_id) & (models.Item.sid == models.Inventory.sid)
+        ).outerjoin(models.Store, (models.Store.user_id == models.Inventory.user_id) & (models.Store.storesid == models.Inventory.qtystoresid)
+        ).filter(models.Inventory.user_id == user.user_id)
+        item = inputs.get("item")
+        if item:
+            q = q.filter(models.Item.description1.ilike(f"%{item}%"))
+        rows = q.limit(50).all()
+        return [{"item": r[0] or "", "qty": float(r[1] or 0), "store": r[2] or ""} for r in rows]
+
+    elif name == "query_items":
+        search = inputs.get("search", "")
+        q = db.query(models.Item.description1, models.Item.sku, models.Item.upc, models.Item.cost, models.Item.price).filter(
+            models.Item.user_id == user.user_id
+        )
+        if search:
+            q = q.filter(
+                (models.Item.description1.ilike(f"%{search}%")) |
+                (models.Item.sku.ilike(f"%{search}%")) |
+                (models.Item.upc.ilike(f"%{search}%"))
+            )
+        rows = q.limit(50).all()
+        return [{"desc": r[0], "sku": r[1], "upc": r[2], "cost": float(r[3] or 0), "price": float(r[4] or 0)} for r in rows]
+
+    elif name == "query_receiving":
+        start = inputs.get("start_date")
+        end = inputs.get("end_date")
+        q = db.query(
+            func.date(models.Receiving.recvdate).label("day"),
+            func.sum(models.Receiving.qty)
+        ).filter(models.Receiving.user_id == user.user_id)
+        if start:
+            q = q.filter(models.Receiving.recvdate >= start)
+        if end:
+            q = q.filter(models.Receiving.recvdate <= end)
+        rows = q.group_by(func.date(models.Receiving.recvdate)).all()
+        return [{"date": str(r[0]), "qty": float(r[1] or 0)} for r in rows]
+
+    elif name == "query_transfers":
+        start = inputs.get("start_date")
+        end = inputs.get("end_date")
+        q = db.query(
+            func.date(models.Transfer.transdate).label("day"),
+            func.sum(models.Transfer.qty)
+        ).filter(models.Transfer.user_id == user.user_id)
+        if start:
+            q = q.filter(models.Transfer.transdate >= start)
+        if end:
+            q = q.filter(models.Transfer.transdate <= end)
+        rows = q.group_by(func.date(models.Transfer.transdate)).all()
+        return [{"date": str(r[0]), "qty": float(r[1] or 0)} for r in rows]
+
+    elif name == "query_adjustments":
+        start = inputs.get("start_date")
+        end = inputs.get("end_date")
+        q = db.query(
+            func.date(models.Adjustment.adjdate).label("day"),
+            func.sum(models.Adjustment.deltaqty)
+        ).filter(models.Adjustment.user_id == user.user_id)
+        if start:
+            q = q.filter(models.Adjustment.adjdate >= start)
+        if end:
+            q = q.filter(models.Adjustment.adjdate <= end)
+        rows = q.group_by(func.date(models.Adjustment.adjdate)).all()
+        return [{"date": str(r[0]), "delta": float(r[1] or 0)} for r in rows]
+
+    elif name == "query_open_pos":
+        q = db.query(
+            models.OpenPO.sid,
+            models.OpenPO.qty_on_order,
+            models.OpenPO.po_number
+        ).filter(models.OpenPO.user_id == user.user_id)
+        rows = q.limit(50).all()
+        return [{"item_sid": r[0], "qty_on_order": float(r[1] or 0), "po": r[2]} for r in rows]
+
+    return {"error": "Unknown tool"}
 
 # ---------------------------------------------------------------------------
 # Onboarding
