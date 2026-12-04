@@ -509,18 +509,6 @@ Use filters for date ranges (start_date, end_date). Use group_by for aggregation
                 }
             }
         ]
-            {
-                "name": "query_inventory",
-                "description": "Query current inventory levels.",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {
-                        "item": {"type": "string", "description": "Item description or SID"},
-                        "store": {"type": "string", "description": "Store code or 'all'"}
-                    }
-                }
-            }
-        ]
 
         # First call to Claude
         resp = httpx.post(
@@ -677,87 +665,6 @@ def _execute_tool(name, inputs, user, db):
             row_dict[col.name] = val
         result.append(row_dict)
     return result[:limit]
-
-    elif name == "query_inventory":
-        q = db.query(
-            models.Item.description1,
-            models.Inventory.qtyqty,
-            models.Store.storecode
-        ).outerjoin(models.Item, (models.Item.user_id == models.Inventory.user_id) & (models.Item.sid == models.Inventory.sid)
-        ).outerjoin(models.Store, (models.Store.user_id == models.Inventory.user_id) & (models.Store.storesid == models.Inventory.qtystoresid)
-        ).filter(models.Inventory.user_id == user.user_id)
-        item = inputs.get("item")
-        if item:
-            q = q.filter(models.Item.description1.ilike(f"%{item}%"))
-        rows = q.limit(50).all()
-        return [{"item": r[0] or "", "qty": float(r[1] or 0), "store": r[2] or ""} for r in rows]
-
-    elif name == "query_items":
-        search = inputs.get("search", "")
-        q = db.query(models.Item.description1, models.Item.sku, models.Item.upc, models.Item.cost, models.Item.price).filter(
-            models.Item.user_id == user.user_id
-        )
-        if search:
-            q = q.filter(
-                (models.Item.description1.ilike(f"%{search}%")) |
-                (models.Item.sku.ilike(f"%{search}%")) |
-                (models.Item.upc.ilike(f"%{search}%"))
-            )
-        rows = q.limit(50).all()
-        return [{"desc": r[0], "sku": r[1], "upc": r[2], "cost": float(r[3] or 0), "price": float(r[4] or 0)} for r in rows]
-
-    elif name == "query_receiving":
-        start = inputs.get("start_date")
-        end = inputs.get("end_date")
-        q = db.query(
-            func.date(models.Receiving.recvdate).label("day"),
-            func.sum(models.Receiving.qty)
-        ).filter(models.Receiving.user_id == user.user_id)
-        if start:
-            q = q.filter(models.Receiving.recvdate >= start)
-        if end:
-            q = q.filter(models.Receiving.recvdate <= end)
-        rows = q.group_by(func.date(models.Receiving.recvdate)).all()
-        return [{"date": str(r[0]), "qty": float(r[1] or 0)} for r in rows]
-
-    elif name == "query_transfers":
-        start = inputs.get("start_date")
-        end = inputs.get("end_date")
-        q = db.query(
-            func.date(models.Transfer.transdate).label("day"),
-            func.sum(models.Transfer.qty)
-        ).filter(models.Transfer.user_id == user.user_id)
-        if start:
-            q = q.filter(models.Transfer.transdate >= start)
-        if end:
-            q = q.filter(models.Transfer.transdate <= end)
-        rows = q.group_by(func.date(models.Transfer.transdate)).all()
-        return [{"date": str(r[0]), "qty": float(r[1] or 0)} for r in rows]
-
-    elif name == "query_adjustments":
-        start = inputs.get("start_date")
-        end = inputs.get("end_date")
-        q = db.query(
-            func.date(models.Adjustment.adjdate).label("day"),
-            func.sum(models.Adjustment.deltaqty)
-        ).filter(models.Adjustment.user_id == user.user_id)
-        if start:
-            q = q.filter(models.Adjustment.adjdate >= start)
-        if end:
-            q = q.filter(models.Adjustment.adjdate <= end)
-        rows = q.group_by(func.date(models.Adjustment.adjdate)).all()
-        return [{"date": str(r[0]), "delta": float(r[1] or 0)} for r in rows]
-
-    elif name == "query_open_pos":
-        q = db.query(
-            models.OpenPO.sid,
-            models.OpenPO.qty_on_order,
-            models.OpenPO.po_number
-        ).filter(models.OpenPO.user_id == user.user_id)
-        rows = q.limit(50).all()
-        return [{"item_sid": r[0], "qty_on_order": float(r[1] or 0), "po": r[2]} for r in rows]
-
-    return {"error": "Unknown tool"}
 
 # ---------------------------------------------------------------------------
 # Onboarding
