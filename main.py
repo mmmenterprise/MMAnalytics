@@ -280,7 +280,8 @@ def _calc_inventory_metrics(metric, cutoff, user, db):
     for d in reversed(all_dates):
         daily_oh[d] = oh
         # Reverse the day's movements to get prior day's on-hand
-        oh = oh + sales_by_day.get(d, 0) - recv_by_day.get(d, 0) + trans_by_day.get(d, 0) - adj_by_day.get(d, 0)
+        sold_qty = sales_by_day.get(d, {}).get("qty", 0)
+        oh = oh + sold_qty - recv_by_day.get(d, 0) + trans_by_day.get(d, 0) - adj_by_day.get(d, 0)
 
     # Calculate the requested metric per day
     points = []
