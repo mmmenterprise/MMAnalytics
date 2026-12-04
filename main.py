@@ -300,8 +300,8 @@ def _calc_inventory_metrics(metric, cutoff, user, db):
             val = (onhand / sold_qty) if sold_qty else 0
         elif metric == "sell_thru":
             val = (sold_qty / (sold_qty + onhand) * 100) if (sold_qty + onhand) else 0
-        elif metric == "gmroi":
-            val = (gm / inv_cost) if inv_cost else 0
+        elif metric == "margin":
+            val = gm  # Sold P$ - COGS
         else:
             val = sold_qty
         points.append({"date": d, "value": round(val, 4)})

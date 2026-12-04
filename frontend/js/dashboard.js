@@ -134,8 +134,8 @@ async function loadChart() {
   const titles = {
     sold_qty: 'Sold Qty',
     sold_p: 'Sold P$',
+    margin: 'Margin',
     turn: 'Turn',
-    gmroi: 'GMROI',
     stock_sales: 'Stock/Sales',
     sell_thru: 'Sell Thru'
   };
@@ -153,6 +153,14 @@ async function loadChart() {
       return;
     }
     const data = await res.json();
+    if (data.error) {
+      ctx.fillStyle = '#ef4444';
+      ctx.font = '12px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('Error: ' + data.error, canvas.width / 2, canvas.height / 2);
+      console.error('Chart error:', data.error);
+      return;
+    }
     drawChart(ctx, canvas, data, metric);
   } catch (err) {
     console.error(err);
