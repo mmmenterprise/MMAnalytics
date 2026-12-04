@@ -443,127 +443,91 @@ class AskRequest(BaseModel):
 @app.post("/ask")
 def ask_ai(payload: AskRequest, user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
     if not user.claude_key_encrypted:
-        return {"answer": "No Claude API key configured. Upload data with a claudeKey to enable AI."}
+        return {"answer": "No Claude API key configured."}
 
     try:
         import httpx
+        import json
+        from decimal import Decimal
+
         claude_key = security.decrypt_claude_key(user.claude_key_encrypted)
         model = user.claude_model or "claude-sonnet-4-20250514"
 
-        # Define tools Claude can use to query the database
-        # General query tool - Claude specifies what it needs
-        tools = [
-            {
-                "name": "query_data",
-                "description": """Query the retail database. You write the query parameters based on the schema below.
+        tools = [{
+            "name": "query_data",
+            "description": """Query the retail database.
 
-TABLES AND COLUMNS:
+Tables: sales_documents (created_datetime, sold_qty, transaction_total_amt, store_number), 
+sales_lines (invn_sbs_item_sid, quantity, price, cost, document_sid),
+inventory (sid, qtystoresid, qtyqty), items (sid, description1, sku, upc, cost, price),
+stores (storesid, storecode, storename), receiving (itemsid, qty, recvdate),
+transfers (itemsid, qty, transdate), adjustments (itemsid, deltaqty, adjdate),
+open_pos (sid, qty_on_order, po_number).
 
-sales_documents:
-  sid (document ID), user_id, created_datetime, modified_datetime, 
-  sold_qty, return_qty, order_qty, transaction_total_amt, transaction_subtotal,
-  sale_total_tax_amt, store_number, subsidiary_number, document_number, 
-  status, receipt_type, order_type, workstation_name, bt_cuid
-
-sales_lines:
-  document_sid, user_id, invn_sbs_item_sid (item SID), quantity, price, 
-  original_price, cost, total_discount_amount, upc, alu, item_type
-
-inventory:
-  sid (item SID), user_id, qtystoresid (store SID), qtysbssid (subsidiary SID), qtyqty (on-hand)
-
-items:
-  sid, user_id, sku, upc, alu, description1, description2, vendorcode, 
-  dcscode, sbsno, cost, price, lastsolddate, lastrcvddate, lastrcvdcost
-
-stores:
-  storesid, user_id, storecode, storename, sbsno, storeno, 
-  address1, address2, address3, address4, address5, address6, zip
-
-receiving:
-  doc_sid, user_id, itemsid (item SID), storesid, sbssid, qty, cost, recvdate
-
-transfers:
-  doc_sid, user_id, itemsid (item SID), storesid, sbssid, qty, cost, transdate
-
-adjustments:
-  doc_sid, user_id, itemsid (item SID), storesid, sbssid, deltaqty, cost, adjdate
-
-open_pos:
-  sid (item SID), user_id, storesid, sbssid, qty_on_order, po_number
-
-subsidiaries:
-  sbssid, user_id, sbsno, sbsname, currencycode
-
-Use filters for date ranges (start_date, end_date). Use group_by for aggregations ('date' or 'item').""",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {
-                        "table": {"type": "string", "description": "Table to query"},
-                        "filters": {"type": "object", "description": "Filter conditions"},
-                        "group_by": {"type": "string", "description": "Aggregation: 'date' or 'item'"},
-                        "order_by": {"type": "string", "description": "Sort field"},
-                        "limit": {"type": "integer", "description": "Max rows"}
-                    },
-                    "required": ["table"]
-                }
+Use group_by='item' for rankings, group_by='date' for time series.""",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "table": {"type": "string"},
+                    "filters": {"type": "object"},
+                    "group_by": {"type": "string"},
+                    "limit": {"type": "integer"}
+                },
+                "required": ["table"]
             }
-        ]
+        }]
 
-        # First call to Claude
-        resp = httpx.post(
-            "https://api.anthropic.com/v1/messages",
-            headers={
-                "x-api-key": claude_key,
-                "anthropic-version": "2023-06-01",
-                "content-type": "application/json"
-            },
-            json={
-                "model": model,
-                "max_tokens": 1024,
-                "tools": tools,
-                "messages": [
-                    {"role": "user", "content": payload.question}
-                ]
-            },
-            timeout=30
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        print(f"Claude response: {data}")  # Debug
+        def serialize(obj):
+            if isinstance(obj, list):
+                return [serialize(i) for i in obj]
+            if isinstance(obj, dict):
+                return {k: serialize(v) for k, v in obj.items()}
+            if isinstance(obj, Decimal):
+                return float(obj)
+            if hasattr(obj, 'isoformat'):
+                return obj.isoformat()
+            return obj
 
-        # If Claude wants to use a tool, execute it
-        if data.get("stop_reason") == "tool_use":
+        messages = [{"role": "user", "content": payload.question}]
+
+        for _ in range(3):  # Max 3 tool rounds
+            resp = httpx.post(
+                "https://api.anthropic.com/v1/messages",
+                headers={
+                    "x-api-key": claude_key,
+                    "anthropic-version": "2023-06-01",
+                    "content-type": "application/json"
+                },
+                json={"model": model, "max_tokens": 2048, "tools": tools, "messages": messages},
+                timeout=60
+            )
+            resp.raise_for_status()
+            data = resp.json()
+
+            if data.get("stop_reason") != "tool_use":
+                # Extract text response
+                for block in data.get("content", []):
+                    if block.get("type") == "text":
+                        return {"answer": block.get("text", "")}
+                return {"answer": "No text response from Claude."}
+
+            # Handle tool use
             tool_use = next((c for c in data.get("content", []) if c.get("type") == "tool_use"), None)
-            if tool_use:
-                tool_name = tool_use["name"]
-                tool_input = tool_use.get("input", {})
-                print(f"Tool call: {tool_name} with {tool_input}")  # Debug
-                tool_result = _execute_tool(tool_name, tool_input, user, db)
-                print(f"Tool result: {tool_result}")  # Debug
+            if not tool_use:
+                return {"answer": "Tool use requested but not found."}
 
-                # Send tool result back to Claude
-                resp2 = httpx.post(
-                    "https://api.anthropic.com/v1/messages",
-                    headers={
-                        "x-api-key": claude_key,
-                        "anthropic-version": "2023-06-01",
-                        "content-type": "application/json"
-                    },
-                    json={
-                        "model": model,
-                        "max_tokens": 1024,
-                        "tools": tools,
-                        "messages": [
-                            {"role": "user", "content": payload.question},
-                            {"role": "assistant", "content": data["content"]},
-                            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_use["id"], "content": str(tool_result)}]}
-                        ]
-                    },
-                    timeout=30
-                )
-                resp2.raise_for_status()
-                data = resp2.json()
+            tool_result = _execute_tool(tool_use["name"], tool_use.get("input", {}), user, db)
+            tool_result = serialize(tool_result)
+
+            messages.append({"role": "assistant", "content": data["content"]})
+            messages.append({
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": tool_use["id"], "content": json.dumps(tool_result)}]
+            })
+
+        return {"answer": "Query too complex. Please simplify."}
+    except Exception as e:
+        return {"answer": f"Error: {str(e)}"}
 
         answer = ""
         for block in data.get("content", []):
