@@ -451,19 +451,64 @@ def ask_ai(payload: AskRequest, user: models.User = Depends(get_current_user), d
         model = user.claude_model or "claude-sonnet-4-20250514"
 
         # Define tools Claude can use to query the database
+        # General query tool - Claude specifies what it needs
         tools = [
             {
-                "name": "query_sales",
-                "description": "Query sales data. Returns daily totals or filtered results.",
+                "name": "query_data",
+                "description": """Query the retail database. You write the query parameters based on the schema below.
+
+TABLES AND COLUMNS:
+
+sales_documents:
+  sid (document ID), user_id, created_datetime, modified_datetime, 
+  sold_qty, return_qty, order_qty, transaction_total_amt, transaction_subtotal,
+  sale_total_tax_amt, store_number, subsidiary_number, document_number, 
+  status, receipt_type, order_type, workstation_name, bt_cuid
+
+sales_lines:
+  document_sid, user_id, invn_sbs_item_sid (item SID), quantity, price, 
+  original_price, cost, total_discount_amount, upc, alu, item_type
+
+inventory:
+  sid (item SID), user_id, qtystoresid (store SID), qtysbssid (subsidiary SID), qtyqty (on-hand)
+
+items:
+  sid, user_id, sku, upc, alu, description1, description2, vendorcode, 
+  dcscode, sbsno, cost, price, lastsolddate, lastrcvddate, lastrcvdcost
+
+stores:
+  storesid, user_id, storecode, storename, sbsno, storeno, 
+  address1, address2, address3, address4, address5, address6, zip
+
+receiving:
+  doc_sid, user_id, itemsid (item SID), storesid, sbssid, qty, cost, recvdate
+
+transfers:
+  doc_sid, user_id, itemsid (item SID), storesid, sbssid, qty, cost, transdate
+
+adjustments:
+  doc_sid, user_id, itemsid (item SID), storesid, sbssid, deltaqty, cost, adjdate
+
+open_pos:
+  sid (item SID), user_id, storesid, sbssid, qty_on_order, po_number
+
+subsidiaries:
+  sbssid, user_id, sbsno, sbsname, currencycode
+
+Use filters for date ranges (start_date, end_date). Use group_by for aggregations ('date' or 'item').""",
                 "input_schema": {
                     "type": "object",
                     "properties": {
-                        "start_date": {"type": "string", "description": "Start date YYYY-MM-DD"},
-                        "end_date": {"type": "string", "description": "End date YYYY-MM-DD"},
-                        "store": {"type": "string", "description": "Store code or 'all'"}
-                    }
+                        "table": {"type": "string", "description": "Table to query"},
+                        "filters": {"type": "object", "description": "Filter conditions"},
+                        "group_by": {"type": "string", "description": "Aggregation: 'date' or 'item'"},
+                        "order_by": {"type": "string", "description": "Sort field"},
+                        "limit": {"type": "integer", "description": "Max rows"}
+                    },
+                    "required": ["table"]
                 }
-            },
+            }
+        ]
             {
                 "name": "query_inventory",
                 "description": "Query current inventory levels.",
@@ -538,21 +583,100 @@ def ask_ai(payload: AskRequest, user: models.User = Depends(get_current_user), d
         return {"answer": f"Error calling Claude: {str(e)}"}
 
 def _execute_tool(name, inputs, user, db):
-    from sqlalchemy import func
-    if name == "query_sales":
-        start = inputs.get("start_date")
-        end = inputs.get("end_date")
-        q = db.query(
-            func.date(models.SalesDocument.created_datetime).label("day"),
-            func.sum(models.SalesDocument.sold_qty),
-            func.sum(models.SalesDocument.transaction_total_amt)
-        ).filter(models.SalesDocument.user_id == user.user_id)
-        if start:
-            q = q.filter(models.SalesDocument.created_datetime >= start)
-        if end:
-            q = q.filter(models.SalesDocument.created_datetime <= end)
-        rows = q.group_by(func.date(models.SalesDocument.created_datetime)).all()
-        return [{"date": str(r[0]), "qty": float(r[1] or 0), "amount": float(r[2] or 0)} for r in rows]
+    from sqlalchemy import func, text
+    if name != "query_data":
+        return {"error": "Unknown tool"}
+
+    table = inputs.get("table", "").lower()
+    filters = inputs.get("filters", {})
+    group_by = inputs.get("group_by")
+    order_by = inputs.get("order_by")
+    limit = min(inputs.get("limit", 50), 100)
+
+    # Map table names to models
+    table_map = {
+        "sales_documents": models.SalesDocument,
+        "sales_lines": models.SalesLine,
+        "inventory": models.Inventory,
+        "items": models.Item,
+        "stores": models.Store,
+        "receiving": models.Receiving,
+        "transfers": models.Transfer,
+        "adjustments": models.Adjustment,
+        "open_pos": models.OpenPO,
+    }
+    model = table_map.get(table)
+    if not model:
+        return {"error": f"Unknown table: {table}. Available: {list(table_map.keys())}"}
+
+    q = db.query(model).filter(model.user_id == user.user_id)
+
+    # Apply date filters
+    date_col = None
+    if hasattr(model, "created_datetime"):
+        date_col = model.created_datetime
+    elif hasattr(model, "recvdate"):
+        date_col = model.recvdate
+    elif hasattr(model, "transdate"):
+        date_col = model.transdate
+    elif hasattr(model, "adjdate"):
+        date_col = model.adjdate
+
+    if date_col is not None:
+        if filters.get("start_date"):
+            q = q.filter(date_col >= filters["start_date"])
+        if filters.get("end_date"):
+            q = q.filter(date_col <= filters["end_date"])
+
+    # Group by if requested
+    if group_by == "date" and date_col is not None:
+        if table == "sales_documents":
+            q = db.query(
+                func.date(date_col).label("date"),
+                func.sum(model.sold_qty).label("qty"),
+                func.sum(model.transaction_total_amt).label("amount")
+            ).filter(model.user_id == user.user_id)
+            if filters.get("start_date"):
+                q = q.filter(date_col >= filters["start_date"])
+            if filters.get("end_date"):
+                q = q.filter(date_col <= filters["end_date"])
+            rows = q.group_by(func.date(date_col)).limit(limit).all()
+            return [{"date": str(r[0]), "qty": float(r[1] or 0), "amount": float(r[2] or 0)} for r in rows]
+        elif table == "sales_lines":
+            q = db.query(
+                models.Item.description1,
+                func.sum(models.SalesLine.quantity).label("qty"),
+                func.sum(models.SalesLine.quantity * models.SalesLine.price).label("amount")
+            ).join(
+                models.SalesDocument,
+                (models.SalesDocument.user_id == models.SalesLine.user_id) &
+                (models.SalesDocument.sid == models.SalesLine.document_sid)
+            ).outerjoin(
+                models.Item,
+                (models.Item.user_id == models.SalesLine.user_id) &
+                (models.Item.sid == models.SalesLine.invn_sbs_item_sid)
+            ).filter(models.SalesLine.user_id == user.user_id)
+            if filters.get("start_date"):
+                q = q.filter(models.SalesDocument.created_datetime >= filters["start_date"])
+            if filters.get("end_date"):
+                q = q.filter(models.SalesDocument.created_datetime <= filters["end_date"])
+            rows = q.group_by(models.Item.description1).order_by(func.sum(models.SalesLine.quantity).desc()).limit(limit).all()
+            return [{"item": r[0] or "Unknown", "qty": float(r[1] or 0), "amount": float(r[2] or 0)} for r in rows]
+
+    # Default: return raw rows
+    rows = q.limit(limit).all()
+    result = []
+    for r in rows:
+        row_dict = {}
+        for col in r.__table__.columns:
+            val = getattr(r, col.name)
+            if hasattr(val, "isoformat"):
+                val = val.isoformat()
+            elif isinstance(val, (int, float)):
+                val = float(val) if val else 0
+            row_dict[col.name] = val
+        result.append(row_dict)
+    return result[:limit]
 
     elif name == "query_inventory":
         q = db.query(
