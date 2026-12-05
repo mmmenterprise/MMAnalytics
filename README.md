@@ -12,6 +12,7 @@ uvicorn main:app --reload
 - `GET  /onboard/token`          → short-lived onboarding token
 - `POST /onboard`                → create/update user, returns long-term Bearer token
 - `POST /upload`                 → all data uploads (Authorization: Bearer <token>)
+- `POST /ask`                    → Ask AI: answers questions about the user's data with Claude (uses the user's stored Claude key)
 - `GET  /health`
 
 ## Environment

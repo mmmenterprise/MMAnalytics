@@ -6,6 +6,10 @@ const closeBtn = document.getElementById('close-chat');
 const form = document.getElementById('chat-form');
 const input = document.getElementById('chat-input');
 const messages = document.getElementById('chat-messages');
+const sendBtn = form.querySelector('button[type="submit"]');
+
+// Earlier questions and answers, sent with each request so follow-ups work.
+const chatHistory = [];
 
 toggle.addEventListener('click', () => {
   panel.classList.remove('hidden');
@@ -19,11 +23,12 @@ closeBtn.addEventListener('click', () => {
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
   const question = input.value.trim();
-  if (!question) return;
+  if (!question || sendBtn.disabled) return;
 
   addMessage(question, 'user');
   input.value = '';
-  addMessage('Thinking…', 'ai', true);
+  sendBtn.disabled = true;
+  const thinking = addMessage('Thinking…', 'ai', true);
 
   try {
     const res = await fetch(`${API_BASE}/ask`, {
@@ -32,19 +37,31 @@ form.addEventListener('submit', async (e) => {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${token}`
       },
-      body: JSON.stringify({ question })
+      body: JSON.stringify({ question, history: chatHistory })
     });
 
-    const thinking = messages.querySelector('.thinking');
-    if (thinking) thinking.remove();
+    thinking.remove();
 
-    if (!res.ok) throw new Error('Request failed');
+    if (res.status === 401) {
+      addMessage('Your session has expired. Please log in again.', 'ai');
+      return;
+    }
+    if (!res.ok) {
+      let detail = '';
+      try { detail = (await res.json()).detail || ''; } catch (_) {}
+      throw new Error(`Server error ${res.status}${detail ? ': ' + detail : ''}`);
+    }
+
     const data = await res.json();
-    addMessage(data.answer || 'No response', 'ai');
+    const answer = data.answer || 'No response';
+    addMessage(answer, 'ai');
+    chatHistory.push({ role: 'user', content: question }, { role: 'assistant', content: answer });
   } catch (err) {
-    const thinking = messages.querySelector('.thinking');
-    if (thinking) thinking.remove();
-    addMessage('Sorry, something went wrong. Please try again.', 'ai');
+    thinking.remove();
+    addMessage(`Sorry, something went wrong (${err.message}). Please try again.`, 'ai');
+  } finally {
+    sendBtn.disabled = false;
+    input.focus();
   }
 });
 
@@ -54,4 +71,5 @@ function addMessage(text, role, isThinking = false) {
   div.textContent = text;
   messages.appendChild(div);
   messages.scrollTop = messages.scrollHeight;
+  return div;
 }

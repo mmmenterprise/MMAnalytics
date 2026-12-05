@@ -437,222 +437,414 @@ def dashboard_recommendations(user: models.User = Depends(get_current_user), db:
 # ---------------------------------------------------------------------------
 # Ask AI
 # ---------------------------------------------------------------------------
+import json
+import logging
+from decimal import Decimal
+from typing import List
+
+import anthropic
+
+logger = logging.getLogger("mma.ask")
+
+# Used when the user has no model configured, or their configured model has
+# been retired. (The old default, claude-sonnet-4-20250514, was retired in
+# June 2026, so every request that relied on it failed.)
+ASK_DEFAULT_MODEL = "claude-opus-5-5"
+ASK_MAX_TOOL_ROUNDS = 8
+ASK_MAX_HISTORY_TURNS = 10
+
+QUERY_TOOL = {
+    "name": "query_data",
+    "description": (
+        "Query this retailer's Retail Pro data. Every query is already limited to the "
+        "current user's data. Prefer aggregated queries (group_by 'total', 'date', "
+        "'item' or 'store') over raw rows: raw rows are capped at 100, so never add up "
+        "raw rows to get a total.\n\n"
+        "Tables and useful columns:\n"
+        "- sales_documents: one row per receipt. created_datetime, sold_qty, return_qty, "
+        "transaction_subtotal, transaction_total_amt, store_number, document_number. "
+        "group_by: total | date | store.\n"
+        "- sales_lines: one row per item sold on a receipt (dates come from the receipt). "
+        "invn_sbs_item_sid, quantity, price, cost. Sales amount = quantity * price. "
+        "group_by: total | date | item (ranked by qty, or by amount with order_by='amount').\n"
+        "- inventory: current on-hand quantity. sid (item), qtystoresid (store SID), qtyqty. "
+        "group_by: total | item | store.\n"
+        "- items: item master. sid, sku, upc, alu, description1, description2, vendorcode, "
+        "dcscode, cost, price, lastsolddate, lastrcvddate.\n"
+        "- stores: storesid, storeno, storecode, storename.\n"
+        "- receiving: itemsid, storesid, qty, cost, recvdate.\n"
+        "- transfers: itemsid, storesid, qty, cost, transdate.\n"
+        "- adjustments: itemsid, storesid, deltaqty, cost, adjdate.\n"
+        "- open_pos: sid (item), storesid, qty_on_order, po_number."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "table": {
+                "type": "string",
+                "enum": ["sales_documents", "sales_lines", "inventory", "items", "stores",
+                         "receiving", "transfers", "adjustments", "open_pos"],
+            },
+            "group_by": {
+                "type": "string",
+                "enum": ["none", "total", "date", "item", "store"],
+                "description": "How to aggregate. 'none' returns raw rows.",
+            },
+            "filters": {
+                "type": "object",
+                "description": "All optional.",
+                "properties": {
+                    "start_date": {"type": "string", "description": "YYYY-MM-DD, inclusive"},
+                    "end_date": {"type": "string", "description": "YYYY-MM-DD, inclusive"},
+                    "store_number": {"type": "string", "description": "sales_documents.store_number"},
+                    "storesid": {"type": "string", "description": "Store SID (inventory, receiving, transfers, adjustments, open_pos)"},
+                    "item_sid": {"type": "string", "description": "Item SID"},
+                    "search": {"type": "string", "description": "items only: text to match in description, SKU, UPC or ALU"},
+                },
+            },
+            "order_by": {
+                "type": "string",
+                "enum": ["qty", "amount"],
+                "description": "Ranking for group_by='item' (default qty).",
+            },
+            "limit": {"type": "integer", "description": "Max rows, 1-100 (default 50)."},
+        },
+        "required": ["table"],
+    },
+}
+
+
+class AskTurn(BaseModel):
+    role: str
+    content: str
+
+
 class AskRequest(BaseModel):
     question: str
+    history: List[AskTurn] = []
+
+
+def _jsonable(obj):
+    if isinstance(obj, list):
+        return [_jsonable(i) for i in obj]
+    if isinstance(obj, dict):
+        return {k: _jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, Decimal):
+        return float(obj)
+    if hasattr(obj, "isoformat"):
+        return obj.isoformat()
+    return obj
+
+
+def _ask_system_prompt(user, db):
+    stores = db.query(models.Store.storesid, models.Store.storeno,
+                      models.Store.storecode, models.Store.storename).filter(
+        models.Store.user_id == user.user_id
+    ).limit(50).all()
+    store_lines = "\n".join(
+        f"- storesid={s[0]}, storeno={s[1]}, code={s[2]}, name={s[3]}" for s in stores
+    ) or "- (no stores uploaded)"
+    today = datetime.utcnow().date().isoformat()
+    return (
+        "You are the analytics assistant in M&M RPro Analytics, a dashboard for a retailer "
+        "that uses Retail Pro. Answer the user's questions about their sales, inventory, "
+        "receiving, transfers, adjustments and purchase orders. Use the query_data tool to "
+        "look up the numbers; never invent figures. If the data can't answer the question, "
+        "say so plainly.\n\n"
+        "Keep answers short and concrete: lead with the answer, then the key numbers. Format "
+        "money as $1,234.56. The answer is shown as plain text in a narrow chat panel, so "
+        "don't use markdown headings or tables; short lists starting with '-' are fine.\n\n"
+        f"Today's date is {today} (UTC). Interpret relative dates like 'last week' or "
+        "'this month' from it, and state the date range you used.\n\n"
+        f"The user's stores:\n{store_lines}"
+    )
+
+
+def _history_messages(history):
+    """Turn the chat history from the browser into alternating user/assistant messages."""
+    msgs = []
+    for turn in history[-ASK_MAX_HISTORY_TURNS * 2:]:
+        if turn.role not in ("user", "assistant") or not turn.content.strip():
+            continue
+        if msgs and msgs[-1]["role"] == turn.role:
+            msgs[-1]["content"] += "\n\n" + turn.content
+        else:
+            msgs.append({"role": turn.role, "content": turn.content})
+    while msgs and msgs[0]["role"] != "user":
+        msgs.pop(0)
+    # The new question is appended as a user turn, so history must end on assistant.
+    if msgs and msgs[-1]["role"] == "user":
+        msgs.pop()
+    return msgs
+
+
+def _call_claude(client, model, system, messages):
+    kwargs = dict(model=model, max_tokens=16000, system=system,
+                  tools=[QUERY_TOOL], messages=messages)
+    if model == ASK_DEFAULT_MODEL:
+        kwargs.update(
+            output_config={"effort": "medium"},
+            # If a safety classifier declines, the API retries on a fallback model.
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+        )
+    return client.beta.messages.create(**kwargs)
+
 
 @app.post("/ask")
 def ask_ai(payload: AskRequest, user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    question = payload.question.strip()
+    if not question:
+        return {"answer": "Please type a question."}
     if not user.claude_key_encrypted:
-        return {"answer": "No Claude API key configured."}
+        return {"answer": "No Claude API key is configured for your account. Add one in the "
+                          "M&M RPro Analytics settings in Retail Pro and upload again."}
 
     try:
-        import httpx
-        import json
-        from decimal import Decimal
-
         claude_key = security.decrypt_claude_key(user.claude_key_encrypted)
-        model = user.claude_model or "claude-sonnet-4-20250514"
+    except Exception:
+        logger.exception("Could not decrypt Claude key for user %s", user.user_id)
+        return {"answer": "Your stored Claude API key could not be read (the server's "
+                          "ENCRYPTION_KEY may have changed). Please re-enter your key and upload again."}
 
-        tools = [{
-            "name": "query_data",
-            "description": """Query the retail database.
+    client = anthropic.Anthropic(api_key=claude_key, timeout=120.0, max_retries=2)
+    model = (user.claude_model or "").strip() or ASK_DEFAULT_MODEL
+    system = _ask_system_prompt(user, db)
+    messages = _history_messages(payload.history)
+    messages.append({"role": "user", "content": question})
 
-Tables: sales_documents (created_datetime, sold_qty, transaction_total_amt, store_number), 
-sales_lines (invn_sbs_item_sid, quantity, price, cost, document_sid),
-inventory (sid, qtystoresid, qtyqty), items (sid, description1, sku, upc, cost, price),
-stores (storesid, storecode, storename), receiving (itemsid, qty, recvdate),
-transfers (itemsid, qty, transdate), adjustments (itemsid, deltaqty, adjdate),
-open_pos (sid, qty_on_order, po_number).
+    try:
+        for _ in range(ASK_MAX_TOOL_ROUNDS):
+            try:
+                response = _call_claude(client, model, system, messages)
+            except anthropic.NotFoundError:
+                if model == ASK_DEFAULT_MODEL:
+                    raise
+                # The configured model is retired or unknown: use the default instead.
+                logger.warning("Model %r not found for user %s; using %s",
+                               model, user.user_id, ASK_DEFAULT_MODEL)
+                model = ASK_DEFAULT_MODEL
+                response = _call_claude(client, model, system, messages)
 
-Use group_by='item' for rankings, group_by='date' for time series.""",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "table": {"type": "string"},
-                    "filters": {"type": "object"},
-                    "group_by": {"type": "string"},
-                    "limit": {"type": "integer"}
-                },
-                "required": ["table"]
-            }
-        }]
+            if response.stop_reason == "refusal":
+                return {"answer": "Claude declined to answer that question."}
 
-        def serialize(obj):
-            if isinstance(obj, list):
-                return [serialize(i) for i in obj]
-            if isinstance(obj, dict):
-                return {k: serialize(v) for k, v in obj.items()}
-            if isinstance(obj, Decimal):
-                return float(obj)
-            if hasattr(obj, 'isoformat'):
-                return obj.isoformat()
-            return obj
+            if response.stop_reason != "tool_use":
+                text = "\n\n".join(b.text for b in response.content
+                                   if b.type == "text" and b.text.strip())
+                return {"answer": text.strip() or "Claude returned an empty answer. Please try rephrasing."}
 
-        messages = [{"role": "user", "content": payload.question}]
+            # Run every tool call in this turn and return all results in one message.
+            messages.append({"role": "assistant", "content": response.content})
+            results = []
+            for block in response.content:
+                if block.type != "tool_use":
+                    continue
+                try:
+                    result = _execute_tool(block.name, block.input or {}, user, db)
+                    is_error = isinstance(result, dict) and "error" in result
+                except Exception as e:
+                    db.rollback()
+                    logger.exception("query_data failed: %s", block.input)
+                    result, is_error = {"error": f"Query failed: {e}"}, True
+                results.append({
+                    "type": "tool_result",
+                    "tool_use_id": block.id,
+                    "content": json.dumps(_jsonable(result)),
+                    "is_error": is_error,
+                })
+            messages.append({"role": "user", "content": results})
 
-        for _ in range(3):  # Max 3 tool rounds
-            resp = httpx.post(
-                "https://api.anthropic.com/v1/messages",
-                headers={
-                    "x-api-key": claude_key,
-                    "anthropic-version": "2023-06-01",
-                    "content-type": "application/json"
-                },
-                json={"model": model, "max_tokens": 2048, "tools": tools, "messages": messages},
-                timeout=60
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        return {"answer": "That question needed too many lookups. Please try a narrower question."}
 
-            if data.get("stop_reason") != "tool_use":
-                # Extract text response
-                for block in data.get("content", []):
-                    if block.get("type") == "text":
-                        return {"answer": block.get("text", "")}
-                return {"answer": "No text response from Claude."}
-
-            # Handle tool use
-            tool_use = next((c for c in data.get("content", []) if c.get("type") == "tool_use"), None)
-            if not tool_use:
-                return {"answer": "Tool use requested but not found."}
-
-            tool_result = _execute_tool(tool_use["name"], tool_use.get("input", {}), user, db)
-            tool_result = serialize(tool_result)
-
-            messages.append({"role": "assistant", "content": data["content"]})
-            messages.append({
-                "role": "user",
-                "content": [{"type": "tool_result", "tool_use_id": tool_use["id"], "content": json.dumps(tool_result)}]
-            })
-
-        return {"answer": "Query too complex. Please simplify."}
+    except anthropic.AuthenticationError:
+        return {"answer": "Your Claude API key was rejected. Please check the key in your settings."}
+    except anthropic.PermissionDeniedError as e:
+        return {"answer": f"Your Claude API key can't use this model: {e.message}"}
+    except anthropic.NotFoundError as e:
+        return {"answer": f"Claude model not available: {e.message}"}
+    except anthropic.RateLimitError:
+        return {"answer": "Claude is rate-limiting this API key right now. Please try again in a minute."}
+    except anthropic.BadRequestError as e:
+        logger.error("Claude rejected the request: %s", e.message)
+        return {"answer": f"Claude rejected the request: {e.message}"}
+    except anthropic.APIStatusError as e:
+        logger.error("Claude API error %s: %s", e.status_code, e.message)
+        return {"answer": f"Claude API error ({e.status_code}). Please try again."}
+    except anthropic.APIConnectionError:
+        return {"answer": "Couldn't reach the Claude API. Please try again."}
     except Exception as e:
-        return {"answer": f"Error: {str(e)}"}
+        logger.exception("Ask AI failed")
+        return {"answer": f"Error: {e}"}
 
-        answer = ""
-        for block in data.get("content", []):
-            if block.get("type") == "text":
-                answer += block.get("text", "")
-        return {"answer": answer or "No response from Claude."}
-    except Exception as e:
-        return {"answer": f"Error calling Claude: {str(e)}"}
+
+def _parse_day(value):
+    """Parse 'YYYY-MM-DD' (or an ISO datetime) to a datetime; None if missing/invalid."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).strip()[:19])
+    except ValueError:
+        return None
+
+
+def _date_filters(q, date_col, filters):
+    start = _parse_day(filters.get("start_date"))
+    end = _parse_day(filters.get("end_date"))
+    if start:
+        q = q.filter(date_col >= start)
+    if end:
+        if end.hour == end.minute == end.second == 0:
+            q = q.filter(date_col < end + timedelta(days=1))  # include the whole end day
+        else:
+            q = q.filter(date_col <= end)
+    return q
+
 
 def _execute_tool(name, inputs, user, db):
-    from sqlalchemy import func, text
+    from sqlalchemy import func, or_
     if name != "query_data":
-        return {"error": "Unknown tool"}
+        return {"error": f"Unknown tool: {name}"}
 
-    table = inputs.get("table", "").lower()
-    filters = inputs.get("filters", {})
-    group_by = inputs.get("group_by")
-    order_by = inputs.get("order_by")
-    limit = min(inputs.get("limit", 50), 100)
+    table = str(inputs.get("table") or "").lower()
+    filters = inputs.get("filters") or {}
+    if not isinstance(filters, dict):
+        filters = {}
+    group_by = (inputs.get("group_by") or "none").lower()
+    order_by = (inputs.get("order_by") or "qty").lower()
+    try:
+        limit = max(1, min(int(inputs.get("limit") or 50), 100))
+    except (TypeError, ValueError):
+        limit = 50
 
-    # Map table names to models
-    table_map = {
-        "sales_documents": models.SalesDocument,
-        "sales_lines": models.SalesLine,
-        "inventory": models.Inventory,
-        "items": models.Item,
-        "stores": models.Store,
-        "receiving": models.Receiving,
-        "transfers": models.Transfer,
-        "adjustments": models.Adjustment,
-        "open_pos": models.OpenPO,
-    }
-    model = table_map.get(table)
-    if not model:
-        return {"error": f"Unknown table: {table}. Available: {list(table_map.keys())}"}
+    uid = user.user_id
+    S, L, I, Inv = models.SalesDocument, models.SalesLine, models.Item, models.Inventory
 
-    q = db.query(model).filter(model.user_id == user.user_id)
+    # ---- sales_documents ---------------------------------------------------
+    if table == "sales_documents":
+        def base(*cols):
+            q = db.query(*cols).filter(S.user_id == uid)
+            q = _date_filters(q, S.created_datetime, filters)
+            if filters.get("store_number"):
+                q = q.filter(S.store_number == str(filters["store_number"]))
+            return q
 
-    # Apply date filters
-    date_col = None
-    if hasattr(model, "created_datetime"):
-        date_col = model.created_datetime
-    elif hasattr(model, "recvdate"):
-        date_col = model.recvdate
-    elif hasattr(model, "transdate"):
-        date_col = model.transdate
-    elif hasattr(model, "adjdate"):
-        date_col = model.adjdate
+        sums = (func.count(S.id).label("receipts"),
+                func.coalesce(func.sum(S.sold_qty), 0).label("qty"),
+                func.coalesce(func.sum(S.transaction_total_amt), 0).label("amount"))
+        if group_by == "total":
+            r = base(*sums).first()
+            return {"receipts": r[0], "qty": float(r[1]), "amount": float(r[2])}
+        if group_by == "date":
+            day = func.date(S.created_datetime)
+            rows = base(day, *sums).group_by(day).order_by(day.desc()).limit(limit).all()
+            return [{"date": str(r[0]), "receipts": r[1], "qty": float(r[2]), "amount": float(r[3])}
+                    for r in sorted(rows, key=lambda r: str(r[0]))]
+        if group_by == "store":
+            rows = base(S.store_number, *sums).group_by(S.store_number).order_by(
+                func.sum(S.transaction_total_amt).desc()).limit(limit).all()
+            return [{"store_number": r[0], "receipts": r[1], "qty": float(r[2]), "amount": float(r[3])}
+                    for r in rows]
+        q = base(S).order_by(S.created_datetime.desc())
 
-    if date_col is not None:
-        if filters.get("start_date"):
-            q = q.filter(date_col >= filters["start_date"])
-        if filters.get("end_date"):
-            q = q.filter(date_col <= filters["end_date"])
+    # ---- sales_lines (dates come from the parent receipt) ------------------
+    elif table == "sales_lines":
+        def base(*cols):
+            q = db.query(*cols).select_from(L).join(
+                S, (S.user_id == L.user_id) & (S.sid == L.document_sid)
+            ).filter(L.user_id == uid)
+            q = _date_filters(q, S.created_datetime, filters)
+            if filters.get("store_number"):
+                q = q.filter(S.store_number == str(filters["store_number"]))
+            if filters.get("item_sid"):
+                q = q.filter(L.invn_sbs_item_sid == str(filters["item_sid"]))
+            return q
 
-    # Group by if requested
-    if group_by == "item" and table == "sales_lines":
-        q = db.query(
-            models.Item.description1,
-            func.sum(models.SalesLine.quantity).label("qty"),
-            func.sum(models.SalesLine.quantity * models.SalesLine.price).label("amount")
-        ).join(
-            models.SalesDocument,
-            (models.SalesDocument.user_id == models.SalesLine.user_id) &
-            (models.SalesDocument.sid == models.SalesLine.document_sid)
-        ).outerjoin(
-            models.Item,
-            (models.Item.user_id == models.SalesLine.user_id) &
-            (models.Item.sid == models.SalesLine.invn_sbs_item_sid)
-        ).filter(models.SalesLine.user_id == user.user_id)
-        if filters.get("start_date"):
-            q = q.filter(models.SalesDocument.created_datetime >= filters["start_date"])
-        if filters.get("end_date"):
-            q = q.filter(models.SalesDocument.created_datetime <= filters["end_date"])
-        rows = q.group_by(models.Item.description1).order_by(func.sum(models.SalesLine.quantity).desc()).limit(limit).all()
-        return [{"item": r[0] or "Unknown", "qty": float(r[1] or 0), "amount": float(r[2] or 0)} for r in rows]
+        qty = func.coalesce(func.sum(L.quantity), 0)
+        amount = func.coalesce(func.sum(L.quantity * L.price), 0)
+        cost = func.coalesce(func.sum(L.quantity * L.cost), 0)
+        if group_by == "total":
+            r = base(qty, amount, cost).first()
+            return {"qty": float(r[0]), "amount": float(r[1]), "cost": float(r[2]),
+                    "gross_margin": float(r[1]) - float(r[2])}
+        if group_by == "date":
+            day = func.date(S.created_datetime)
+            rows = base(day, qty, amount, cost).group_by(day).order_by(day.desc()).limit(limit).all()
+            return [{"date": str(r[0]), "qty": float(r[1]), "amount": float(r[2]), "cost": float(r[3])}
+                    for r in sorted(rows, key=lambda r: str(r[0]))]
+        if group_by == "store":
+            rows = base(S.store_number, qty, amount, cost).group_by(S.store_number).order_by(
+                amount.desc()).limit(limit).all()
+            return [{"store_number": r[0], "qty": float(r[1]), "amount": float(r[2]), "cost": float(r[3])}
+                    for r in rows]
+        if group_by == "item":
+            rows = base(L.invn_sbs_item_sid, func.max(I.description1), func.max(I.sku), qty, amount, cost
+                        ).outerjoin(
+                I, (I.user_id == L.user_id) & (I.sid == L.invn_sbs_item_sid)
+            ).group_by(L.invn_sbs_item_sid).order_by(
+                (amount if order_by == "amount" else qty).desc()).limit(limit).all()
+            return [{"item_sid": r[0], "item": r[1] or "Unknown", "sku": r[2], "qty": float(r[3]),
+                     "amount": float(r[4]), "cost": float(r[5])} for r in rows]
+        q = base(L)
 
-    if group_by == "date" and date_col is not None:
-        if table == "sales_documents":
-            q = db.query(
-                func.date(date_col).label("date"),
-                func.sum(model.sold_qty).label("qty"),
-                func.sum(model.transaction_total_amt).label("amount")
-            ).filter(model.user_id == user.user_id)
-            if filters.get("start_date"):
-                q = q.filter(date_col >= filters["start_date"])
-            if filters.get("end_date"):
-                q = q.filter(date_col <= filters["end_date"])
-            rows = q.group_by(func.date(date_col)).limit(limit).all()
-            return [{"date": str(r[0]), "qty": float(r[1] or 0), "amount": float(r[2] or 0)} for r in rows]
-        elif table == "sales_lines":
-            q = db.query(
-                models.Item.description1,
-                func.sum(models.SalesLine.quantity).label("qty"),
-                func.sum(models.SalesLine.quantity * models.SalesLine.price).label("amount")
-            ).join(
-                models.SalesDocument,
-                (models.SalesDocument.user_id == models.SalesLine.user_id) &
-                (models.SalesDocument.sid == models.SalesLine.document_sid)
-            ).outerjoin(
-                models.Item,
-                (models.Item.user_id == models.SalesLine.user_id) &
-                (models.Item.sid == models.SalesLine.invn_sbs_item_sid)
-            ).filter(models.SalesLine.user_id == user.user_id)
-            if filters.get("start_date"):
-                q = q.filter(models.SalesDocument.created_datetime >= filters["start_date"])
-            if filters.get("end_date"):
-                q = q.filter(models.SalesDocument.created_datetime <= filters["end_date"])
-            rows = q.group_by(models.Item.description1).order_by(func.sum(models.SalesLine.quantity).desc()).limit(limit).all()
-            return [{"item": r[0] or "Unknown", "qty": float(r[1] or 0), "amount": float(r[2] or 0)} for r in rows]
+    # ---- inventory (current snapshot, no dates) ----------------------------
+    elif table == "inventory":
+        def base(*cols):
+            q = db.query(*cols).select_from(Inv).filter(Inv.user_id == uid)
+            if filters.get("storesid"):
+                q = q.filter(Inv.qtystoresid == str(filters["storesid"]))
+            if filters.get("item_sid"):
+                q = q.filter(Inv.sid == str(filters["item_sid"]))
+            return q
 
-    # Default: return raw rows
+        on_hand = func.coalesce(func.sum(Inv.qtyqty), 0)
+        if group_by == "total":
+            r = base(on_hand, func.count(func.distinct(Inv.sid))).first()
+            return {"on_hand_qty": float(r[0]), "items": r[1]}
+        if group_by == "store":
+            rows = base(Inv.qtystoresid, func.max(models.Store.storename), on_hand).outerjoin(
+                models.Store, (models.Store.user_id == Inv.user_id) & (models.Store.storesid == Inv.qtystoresid)
+            ).group_by(Inv.qtystoresid).order_by(on_hand.desc()).limit(limit).all()
+            return [{"storesid": r[0], "store": r[1], "on_hand_qty": float(r[2])} for r in rows]
+        if group_by == "item":
+            rows = base(Inv.sid, func.max(I.description1), func.max(I.sku), on_hand).outerjoin(
+                I, (I.user_id == Inv.user_id) & (I.sid == Inv.sid)
+            ).group_by(Inv.sid).order_by(on_hand.desc()).limit(limit).all()
+            return [{"item_sid": r[0], "item": r[1] or "Unknown", "sku": r[2], "on_hand_qty": float(r[3])}
+                    for r in rows]
+        q = base(Inv)
+
+    # ---- everything else: raw rows -----------------------------------------
+    else:
+        table_map = {
+            "items": (I, None, "sid"),
+            "stores": (models.Store, None, None),
+            "receiving": (models.Receiving, models.Receiving.recvdate, "itemsid"),
+            "transfers": (models.Transfer, models.Transfer.transdate, "itemsid"),
+            "adjustments": (models.Adjustment, models.Adjustment.adjdate, "itemsid"),
+            "open_pos": (models.OpenPO, None, "sid"),
+        }
+        if table not in table_map:
+            return {"error": f"Unknown table: {table}. Available: sales_documents, sales_lines, "
+                             f"inventory, {', '.join(table_map)}"}
+        model, date_col, item_col = table_map[table]
+        q = db.query(model).filter(model.user_id == uid)
+        if date_col is not None:
+            q = _date_filters(q, date_col, filters).order_by(date_col.desc())
+        if item_col and filters.get("item_sid"):
+            q = q.filter(getattr(model, item_col) == str(filters["item_sid"]))
+        if filters.get("storesid") and hasattr(model, "storesid"):
+            q = q.filter(model.storesid == str(filters["storesid"]))
+        if table == "items" and filters.get("search"):
+            term = f"%{filters['search']}%"
+            q = q.filter(or_(I.description1.ilike(term), I.description2.ilike(term),
+                             I.sku.ilike(term), I.upc.ilike(term), I.alu.ilike(term)))
+        if group_by == "total":
+            return {"rows": q.count()}
+
     rows = q.limit(limit).all()
-    result = []
-    for r in rows:
-        row_dict = {}
-        for col in r.__table__.columns:
-            val = getattr(r, col.name)
-            if hasattr(val, "isoformat"):
-                val = val.isoformat()
-            elif isinstance(val, (int, float)):
-                val = float(val) if val else 0
-            row_dict[col.name] = val
-        result.append(row_dict)
-    return result[:limit]
+    return [{col.name: getattr(r, col.name) for col in r.__table__.columns
+             if col.name not in ("id", "user_id")} for r in rows]
 
 # ---------------------------------------------------------------------------
 # Onboarding
