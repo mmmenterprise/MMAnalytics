@@ -13,6 +13,21 @@ import security
 # Create tables
 Base.metadata.create_all(bind=engine)
 
+def _add_missing_columns():
+    """create_all() doesn't add columns to tables that already exist, so add new ones here."""
+    from sqlalchemy import inspect, text
+    new_columns = {"open_pos": [("upload_time", "VARCHAR(50)")]}
+    insp = inspect(engine)
+    with engine.begin() as conn:
+        for table, cols in new_columns.items():
+            existing = {c["name"] for c in insp.get_columns(table)}
+            for name, ddl in cols:
+                if name not in existing:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
+                    conn.execute(text(f"CREATE INDEX IF NOT EXISTS ix_{table}_{name} ON {table} ({name})"))
+
+_add_missing_columns()
+
 app = FastAPI(title="MMA Server", version="0.1.0")
 
 app.add_middleware(
@@ -1016,6 +1031,10 @@ def _handle_inventory(payload, user, db):
             ))
 
 def _handle_open_pos(payload, user, db):
+    """Open POs are a snapshot sent in several batches that share one uploadTime.
+    Rows from any other uploadTime belong to an older snapshot and are deleted."""
+    from sqlalchemy import or_
+    snapshot = (payload.uploadTime or "").strip()
     for row in payload.data or []:
         db.add(models.OpenPO(
             user_id=user.user_id,
@@ -1023,8 +1042,14 @@ def _handle_open_pos(payload, user, db):
             storesid=row.get("storesid") or row.get("qtystoresid"),
             sbssid=row.get("sbssid") or row.get("qtysbssid"),
             qty_on_order=row.get("qty_on_order") or row.get("qtyqty"),
-            po_number=row.get("po_number")
+            po_number=row.get("po_number"),
+            upload_time=snapshot,
         ))
+    if snapshot:
+        db.query(models.OpenPO).filter(
+            models.OpenPO.user_id == user.user_id,
+            or_(models.OpenPO.upload_time != snapshot, models.OpenPO.upload_time.is_(None)),
+        ).delete(synchronize_session=False)
 
 def _handle_sales(payload, user, db):
     for doc in payload.data or []:
@@ -1064,62 +1089,68 @@ def _handle_sales(payload, user, db):
                 alu=line.get("alu")
             ))
 
+def _parse_upload_datetime(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+def _doc_sid(row):
+    """Document SID of a receiving / transfer / adjustment line."""
+    return row.get("docsid") or row.get("doc_sid") or row.get("docSid")
+
+def _replace_documents(model, payload, user, db, make_row):
+    """Load document lines so that re-sending a document replaces it instead of
+    duplicating it: every document in this upload has its existing lines deleted
+    first. Rows without a docsid (uploader not yet updated) are just added."""
+    rows = payload.data or []
+    doc_sids = {str(_doc_sid(r)) for r in rows if _doc_sid(r)}
+    if doc_sids:
+        db.query(model).filter(
+            model.user_id == user.user_id,
+            model.doc_sid.in_(doc_sids),
+        ).delete(synchronize_session=False)
+    for row in rows:
+        doc_sid = _doc_sid(row)
+        db.add(make_row(row, str(doc_sid) if doc_sid else row.get("sid")))
+
 def _handle_adjustments(payload, user, db):
-    for row in payload.data or []:
-        adjdate = None
-        if row.get("adjdate"):
-            try:
-                adjdate = datetime.fromisoformat(row["adjdate"].replace("Z", "+00:00"))
-            except Exception:
-                pass
-        db.add(models.Adjustment(
-            user_id=user.user_id,
-            doc_sid=row.get("sid"),
-            itemsid=row.get("itemsid"),
-            storesid=row.get("storesid"),
-            sbssid=row.get("sbssid"),
-            deltaqty=_to_decimal(row.get("deltaqty")),
-            cost=_to_decimal(row.get("cost")),
-            adjdate=adjdate
-        ))
+    _replace_documents(models.Adjustment, payload, user, db, lambda row, doc_sid: models.Adjustment(
+        user_id=user.user_id,
+        doc_sid=doc_sid,
+        itemsid=row.get("itemsid"),
+        storesid=row.get("storesid"),
+        sbssid=row.get("sbssid"),
+        deltaqty=_to_decimal(row.get("deltaqty")),
+        cost=_to_decimal(row.get("cost")),
+        adjdate=_parse_upload_datetime(row.get("adjdate")),
+    ))
 
 def _handle_transfers(payload, user, db):
-    for row in payload.data or []:
-        transdate = None
-        if row.get("transdate"):
-            try:
-                transdate = datetime.fromisoformat(row["transdate"].replace("Z", "+00:00"))
-            except Exception:
-                pass
-        db.add(models.Transfer(
-            user_id=user.user_id,
-            doc_sid=row.get("sid"),
-            itemsid=row.get("itemsid"),
-            storesid=row.get("storesid"),
-            sbssid=row.get("sbssid"),
-            qty=_to_decimal(row.get("qty")),
-            cost=_to_decimal(row.get("cost")),
-            transdate=transdate
-        ))
+    _replace_documents(models.Transfer, payload, user, db, lambda row, doc_sid: models.Transfer(
+        user_id=user.user_id,
+        doc_sid=doc_sid,
+        itemsid=row.get("itemsid"),
+        storesid=row.get("storesid"),
+        sbssid=row.get("sbssid"),
+        qty=_to_decimal(row.get("qty")),
+        cost=_to_decimal(row.get("cost")),
+        transdate=_parse_upload_datetime(row.get("transdate")),
+    ))
 
 def _handle_receiving(payload, user, db):
-    for row in payload.data or []:
-        recvdate = None
-        if row.get("recvdate"):
-            try:
-                recvdate = datetime.fromisoformat(row["recvdate"].replace("Z", "+00:00"))
-            except Exception:
-                pass
-        db.add(models.Receiving(
-            user_id=user.user_id,
-            doc_sid=row.get("sid"),
-            itemsid=row.get("itemsid"),
-            storesid=row.get("storesid"),
-            sbssid=row.get("sbssid"),
-            qty=_to_decimal(row.get("qty")),
-            cost=_to_decimal(row.get("cost")),
-            recvdate=recvdate
-        ))
+    _replace_documents(models.Receiving, payload, user, db, lambda row, doc_sid: models.Receiving(
+        user_id=user.user_id,
+        doc_sid=doc_sid,
+        itemsid=row.get("itemsid"),
+        storesid=row.get("storesid"),
+        sbssid=row.get("sbssid"),
+        qty=_to_decimal(row.get("qty")),
+        cost=_to_decimal(row.get("cost")),
+        recvdate=_parse_upload_datetime(row.get("recvdate")),
+    ))
 
 def _handle_logins(payload, user, db):
     # claudeKey / claudeModel live on the payload itself

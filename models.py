@@ -125,6 +125,7 @@ class OpenPO(Base):
     sbssid = Column(String(30), index=True)
     qty_on_order = Column(Numeric(12, 2))
     po_number = Column(String(50))
+    upload_time = Column(String(50), index=True)  # uploadTime of the snapshot this row came from
 
 class SalesDocument(Base):
     __tablename__ = "sales_documents"
