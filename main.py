@@ -1167,13 +1167,16 @@ def _load_documents(model, payload, user, db, date_field, qty_field):
             model.doc_sid.in_(list(docs)),
         ).delete(synchronize_session=False)
 
+    def text(value):
+        return str(value).strip() or None if value is not None else None
+
     def add(line, doc_sid):
         db.add(model(**{
             "user_id": user.user_id,
             "doc_sid": doc_sid,
-            "itemsid": line.get("itemsid"),
-            "storesid": line.get("storesid"),
-            "sbssid": line.get("sbssid"),
+            "itemsid": text(line.get("itemsid")),
+            "storesid": text(line.get("storesid")),
+            "sbssid": text(line.get("sbssid")),
             qty_field: _to_decimal(line.get(qty_field)),
             "cost": _to_decimal(line.get("cost")),
             date_field: _parse_upload_datetime(line.get(date_field)),
