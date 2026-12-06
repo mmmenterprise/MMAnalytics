@@ -1036,8 +1036,8 @@ def _handle_open_pos(payload, user, db):
     - Rows from any other uploadTime belong to an older snapshot and are deleted.
     - A row is identified by (po_number, item sid, storesid). If a batch is re-sent,
       its rows replace the ones already loaded for this snapshot.
-    - The same PO/item/store appearing more than once in one batch is treated as
-      separate PO lines, so the quantities are added together.
+    - The same PO/item/store appearing more than once in one batch is a duplicate
+      (e.g. PO 5001 in Retail Pro); only the first one is kept.
     """
     from sqlalchemy import or_
     snapshot = (payload.uploadTime or "").strip()
@@ -1049,9 +1049,7 @@ def _handle_open_pos(payload, user, db):
         key = (str(row.get("po_number")), str(itemsid), str(storesid))
         raw_qty = row["qty_on_order"] if row.get("qty_on_order") is not None else row.get("qtyqty")
         qty = _to_decimal(raw_qty) or 0
-        if key in merged:
-            merged[key]["qty_on_order"] += qty
-        else:
+        if key not in merged:
             merged[key] = dict(
                 user_id=user.user_id,
                 sid=itemsid,
