@@ -487,9 +487,13 @@ QUERY_TOOL = {
         "- items: item master. sid, sku, upc, alu, description1, description2, vendorcode, "
         "dcscode, cost, price, lastsolddate, lastrcvddate.\n"
         "- stores: storesid, storeno, storecode, storename.\n"
-        "- receiving: itemsid, storesid, qty, cost, recvdate.\n"
-        "- transfers: itemsid, storesid, qty, cost, transdate.\n"
-        "- adjustments: itemsid, storesid, deltaqty, cost, adjdate.\n"
+        "- receiving: stock coming into a store, including stock transferred in from "
+        "another store. doc_sid (receiving document), itemsid, storesid (receiving store), "
+        "qty, cost, recvdate.\n"
+        "- transfers: stock sent out of a store to another store. doc_sid (transfer "
+        "document), itemsid, storesid (the store sending the stock), qty, cost, transdate. "
+        "The incoming side of a transfer is recorded in receiving, not here.\n"
+        "- adjustments: doc_sid, itemsid, storesid, deltaqty (+/- change), cost, adjdate.\n"
         "- open_pos: sid (item), storesid, qty_on_order, po_number."
     ),
     "input_schema": {
