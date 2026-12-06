@@ -1128,59 +1128,71 @@ def _parse_upload_datetime(value):
         return None
 
 def _doc_sid(row):
-    """Document SID of a receiving / transfer / adjustment line."""
+    """Document SID of a receiving / transfer / adjustment document."""
     return row.get("docsid") or row.get("doc_sid") or row.get("docSid")
 
-def _replace_documents(model, payload, user, db, make_row):
-    """Load document lines so that re-sending a document replaces it instead of
-    duplicating it: every document in this upload has its existing lines deleted
-    first. Rows without a docsid (uploader not yet updated) are just added."""
-    rows = payload.data or []
-    doc_sids = {str(_doc_sid(r)) for r in rows if _doc_sid(r)}
-    if doc_sids:
+def _load_documents(model, payload, user, db, date_field, qty_field):
+    """Load receiving / transfer / adjustment documents so that re-sending a
+    document replaces it instead of duplicating it.
+
+    Expected format: one entry per document, with its lines in "items":
+      {"docsid", "storesid", "sbssid", <date_field>, "items": [{"itemsid", <qty_field>, "cost"}]}
+    The old flat format (one entry per line, no "items") is still accepted.
+
+    Every document in the upload has its existing lines deleted before the new
+    lines are inserted. If a document appears more than once in the same upload,
+    the last copy wins. Lines without a docsid are just added.
+    """
+    docs = {}       # docsid -> list of line dicts (header fields merged in)
+    loose = []      # lines with no docsid
+    for entry in payload.data or []:
+        if not isinstance(entry, dict):
+            continue
+        header = {k: v for k, v in entry.items() if k != "items"}
+        lines = entry.get("items")
+        lines = [dict(header, **line) for line in lines] if isinstance(lines, list) else [header]
+        doc_sid = _doc_sid(header)
+        if doc_sid:
+            doc_sid = str(doc_sid)
+            if isinstance(entry.get("items"), list):
+                docs[doc_sid] = lines                      # whole document: last copy wins
+            else:
+                docs.setdefault(doc_sid, []).extend(lines)  # flat format: one line per entry
+        else:
+            loose.extend(lines)
+
+    if docs:
         db.query(model).filter(
             model.user_id == user.user_id,
-            model.doc_sid.in_(doc_sids),
+            model.doc_sid.in_(list(docs)),
         ).delete(synchronize_session=False)
-    for row in rows:
-        doc_sid = _doc_sid(row)
-        db.add(make_row(row, str(doc_sid) if doc_sid else row.get("sid")))
 
-def _handle_adjustments(payload, user, db):
-    _replace_documents(models.Adjustment, payload, user, db, lambda row, doc_sid: models.Adjustment(
-        user_id=user.user_id,
-        doc_sid=doc_sid,
-        itemsid=row.get("itemsid"),
-        storesid=row.get("storesid"),
-        sbssid=row.get("sbssid"),
-        deltaqty=_to_decimal(row.get("deltaqty")),
-        cost=_to_decimal(row.get("cost")),
-        adjdate=_parse_upload_datetime(row.get("adjdate")),
-    ))
+    def add(line, doc_sid):
+        db.add(model(**{
+            "user_id": user.user_id,
+            "doc_sid": doc_sid,
+            "itemsid": line.get("itemsid"),
+            "storesid": line.get("storesid"),
+            "sbssid": line.get("sbssid"),
+            qty_field: _to_decimal(line.get(qty_field)),
+            "cost": _to_decimal(line.get("cost")),
+            date_field: _parse_upload_datetime(line.get(date_field)),
+        }))
 
-def _handle_transfers(payload, user, db):
-    _replace_documents(models.Transfer, payload, user, db, lambda row, doc_sid: models.Transfer(
-        user_id=user.user_id,
-        doc_sid=doc_sid,
-        itemsid=row.get("itemsid"),
-        storesid=row.get("storesid"),
-        sbssid=row.get("sbssid"),
-        qty=_to_decimal(row.get("qty")),
-        cost=_to_decimal(row.get("cost")),
-        transdate=_parse_upload_datetime(row.get("transdate")),
-    ))
+    for doc_sid, lines in docs.items():
+        for line in lines:
+            add(line, doc_sid)
+    for line in loose:
+        add(line, line.get("sid"))
 
 def _handle_receiving(payload, user, db):
-    _replace_documents(models.Receiving, payload, user, db, lambda row, doc_sid: models.Receiving(
-        user_id=user.user_id,
-        doc_sid=doc_sid,
-        itemsid=row.get("itemsid"),
-        storesid=row.get("storesid"),
-        sbssid=row.get("sbssid"),
-        qty=_to_decimal(row.get("qty")),
-        cost=_to_decimal(row.get("cost")),
-        recvdate=_parse_upload_datetime(row.get("recvdate")),
-    ))
+    _load_documents(models.Receiving, payload, user, db, date_field="recvdate", qty_field="qty")
+
+def _handle_transfers(payload, user, db):
+    _load_documents(models.Transfer, payload, user, db, date_field="transdate", qty_field="qty")
+
+def _handle_adjustments(payload, user, db):
+    _load_documents(models.Adjustment, payload, user, db, date_field="adjdate", qty_field="deltaqty")
 
 def _handle_logins(payload, user, db):
     # claudeKey / claudeModel live on the payload itself
