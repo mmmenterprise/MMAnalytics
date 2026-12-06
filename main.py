@@ -1181,7 +1181,7 @@ def _load_documents(model, payload, user, db, date_field, qty_field):
             "itemsid": text(line.get("itemsid")),
             "storesid": text(line.get("storesid")),
             "sbssid": text(line.get("sbssid")),
-            qty_field: _to_decimal(line.get(qty_field)),
+            qty_field: _to_decimal(line.get(qty_field)) or 0,  # empty quantity = 0
             "cost": _to_decimal(line.get("cost")),
             date_field: _parse_upload_datetime(line.get(date_field)),
         }))
