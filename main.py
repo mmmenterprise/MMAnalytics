@@ -1032,24 +1032,55 @@ def _handle_inventory(payload, user, db):
 
 def _handle_open_pos(payload, user, db):
     """Open POs are a snapshot sent in several batches that share one uploadTime.
-    Rows from any other uploadTime belong to an older snapshot and are deleted."""
+
+    - Rows from any other uploadTime belong to an older snapshot and are deleted.
+    - A row is identified by (po_number, item sid, storesid). If a batch is re-sent,
+      its rows replace the ones already loaded for this snapshot.
+    - The same PO/item/store appearing more than once in one batch is treated as
+      separate PO lines, so the quantities are added together.
+    """
     from sqlalchemy import or_
     snapshot = (payload.uploadTime or "").strip()
+
+    merged = {}
     for row in payload.data or []:
-        db.add(models.OpenPO(
-            user_id=user.user_id,
-            sid=row.get("sid"),
-            storesid=row.get("storesid") or row.get("qtystoresid"),
-            sbssid=row.get("sbssid") or row.get("qtysbssid"),
-            qty_on_order=row.get("qty_on_order") or row.get("qtyqty"),
-            po_number=row.get("po_number"),
-            upload_time=snapshot,
-        ))
+        storesid = row.get("storesid") or row.get("qtystoresid")
+        key = (str(row.get("po_number")), str(row.get("sid")), str(storesid))
+        raw_qty = row["qty_on_order"] if row.get("qty_on_order") is not None else row.get("qtyqty")
+        qty = _to_decimal(raw_qty) or 0
+        if key in merged:
+            merged[key]["qty_on_order"] += qty
+        else:
+            merged[key] = dict(
+                user_id=user.user_id,
+                sid=row.get("sid"),
+                storesid=storesid,
+                sbssid=row.get("sbssid") or row.get("qtysbssid"),
+                qty_on_order=qty,
+                po_number=row.get("po_number"),
+                upload_time=snapshot,
+            )
+
     if snapshot:
+        # Drop older snapshots.
         db.query(models.OpenPO).filter(
             models.OpenPO.user_id == user.user_id,
             or_(models.OpenPO.upload_time != snapshot, models.OpenPO.upload_time.is_(None)),
         ).delete(synchronize_session=False)
+        # Drop rows of this snapshot that this batch re-sends.
+        po_numbers = {k[0] for k in merged}
+        if po_numbers:
+            for existing in db.query(models.OpenPO).filter(
+                models.OpenPO.user_id == user.user_id,
+                models.OpenPO.upload_time == snapshot,
+                models.OpenPO.po_number.in_(po_numbers),
+            ):
+                if (str(existing.po_number), str(existing.sid), str(existing.storesid)) in merged:
+                    db.delete(existing)
+        db.flush()
+
+    for values in merged.values():
+        db.add(models.OpenPO(**values))
 
 def _handle_sales(payload, user, db):
     for doc in payload.data or []:
