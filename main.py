@@ -1045,7 +1045,8 @@ def _handle_open_pos(payload, user, db):
     merged = {}
     for row in payload.data or []:
         storesid = row.get("storesid") or row.get("qtystoresid")
-        key = (str(row.get("po_number")), str(row.get("sid")), str(storesid))
+        itemsid = row.get("itemsid") or row.get("sid")  # item SID ("sid" from older uploaders)
+        key = (str(row.get("po_number")), str(itemsid), str(storesid))
         raw_qty = row["qty_on_order"] if row.get("qty_on_order") is not None else row.get("qtyqty")
         qty = _to_decimal(raw_qty) or 0
         if key in merged:
@@ -1053,7 +1054,7 @@ def _handle_open_pos(payload, user, db):
         else:
             merged[key] = dict(
                 user_id=user.user_id,
-                sid=row.get("sid"),
+                sid=itemsid,
                 storesid=storesid,
                 sbssid=row.get("sbssid") or row.get("qtysbssid"),
                 qty_on_order=qty,

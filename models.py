@@ -120,7 +120,7 @@ class OpenPO(Base):
     __tablename__ = "open_pos"
     id = Column(Integer, primary_key=True)
     user_id = Column(String(50), index=True)
-    sid = Column(String(30), index=True)          # item SID
+    sid = Column(String(30), index=True)          # item SID (sent as "itemsid")
     storesid = Column(String(30), index=True)
     sbssid = Column(String(30), index=True)
     qty_on_order = Column(Numeric(12, 2))
