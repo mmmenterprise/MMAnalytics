@@ -16,12 +16,12 @@ document.getElementById('login-form').addEventListener('submit', async (e) => {
 
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
-      throw new Error(data.message || 'Login failed');
+      throw new Error(data.detail || data.message || 'Login failed');
     }
 
     const data = await res.json();
     localStorage.setItem('mma_token', data.token);
-    localStorage.setItem('mma_email', email);
+    localStorage.setItem('mma_email', data.email || email);
     window.location.href = 'dashboard.html';
   } catch (err) {
     errorEl.textContent = err.message || 'Unable to sign in';

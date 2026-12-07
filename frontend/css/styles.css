@@ -204,3 +204,11 @@ th { font-size: 0.85rem; color: var(--text-muted); font-weight: 600; }
 .chat-form input { flex: 1; padding: 0.6rem 0.75rem; border: 1px solid var(--border); border-radius: 6px; }
 .chat-form button { width: auto; padding: 0.6rem 1rem; }
 .chat-form button:disabled { opacity: 0.6; cursor: wait; }
+
+/* Password pages */
+.auth-link { text-align: center; margin-top: 1.25rem; font-size: 0.9rem; }
+.auth-link a { color: var(--primary); text-decoration: none; }
+.auth-link a:hover { text-decoration: underline; }
+.notice { background: #ecfdf5; color: #065f46; border-radius: 6px; padding: 0.75rem 1rem; font-size: 0.95rem; }
+.hint { color: var(--text-muted); font-size: 0.85rem; margin: -0.25rem 0 1rem; }
+.header-right a.btn-secondary { text-decoration: none; display: inline-block; font-size: 0.9rem; }

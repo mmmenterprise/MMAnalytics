@@ -10,6 +10,18 @@ class Settings(BaseSettings):
     onboarding_token_expire_minutes: int = 30
     encryption_key: str = "change-me-32-byte-key-for-fernet!!"  # must be url-safe base64 32 bytes in prod
 
+    # Dashboard sign-in
+    session_days: int = 30                        # how long a dashboard sign-in lasts
+    password_reset_minutes: int = 60              # how long a set/reset-password link works
+    frontend_url: str = "https://mmanalyticsnow.com"  # where set-password.html is served
+
+    # Outgoing email (password links)
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""                           # defaults to smtp_user
+
     class Config:
         env_file = ".env"
 

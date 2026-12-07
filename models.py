@@ -163,3 +163,28 @@ class SalesLine(Base):
     item_type = Column(String(10))
     upc = Column(String(50))
     alu = Column(String(50))
+
+
+class DashboardUser(Base):
+    """A person who can sign in to the web dashboard for an account.
+    The uploader sends the list of emails; each person sets their own password."""
+    __tablename__ = "dashboard_users"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(String(50), ForeignKey("users.user_id"), index=True, nullable=False)  # account
+    email = Column(String(255), unique=True, index=True, nullable=False)  # stored lowercase
+    password_hash = Column(String(255), nullable=True)   # null until they set a password
+    active = Column(Boolean, default=True, nullable=False)
+    reset_token_hash = Column(String(64), unique=True, index=True, nullable=True)
+    reset_expires_at = Column(DateTime, nullable=True)
+    reset_sent_at = Column(DateTime, nullable=True)
+    password_set_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+class DashboardSession(Base):
+    """One signed-in browser. Separate from the uploader's API token."""
+    __tablename__ = "dashboard_sessions"
+    id = Column(Integer, primary_key=True)
+    token_hash = Column(String(64), unique=True, index=True, nullable=False)
+    dashboard_user_id = Column(Integer, ForeignKey("dashboard_users.id"), index=True, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    expires_at = Column(DateTime, nullable=False)

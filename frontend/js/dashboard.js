@@ -2,15 +2,30 @@ const API_BASE = 'https://api.mmanalyticsnow.com';
 const token = localStorage.getItem('mma_token');
 
 if (!token) {
-  window.location.href = 'login.html';
+  window.location.href = 'index.html';
 }
+
+// If the session has ended (expired, signed out elsewhere, password changed),
+// any API call returns 401: send the user back to sign in.
+const _fetch = window.fetch.bind(window);
+window.fetch = async (...args) => {
+  const res = await _fetch(...args);
+  if (res.status === 401) {
+    localStorage.removeItem('mma_token');
+    window.location.href = 'index.html';
+  }
+  return res;
+};
 
 document.getElementById('user-email').textContent = localStorage.getItem('mma_email') || '';
 
-document.getElementById('logout-btn').addEventListener('click', () => {
+document.getElementById('logout-btn').addEventListener('click', async () => {
+  try {
+    await _fetch(`${API_BASE}/logout`, { method: 'POST', headers: { 'Authorization': `Bearer ${token}` } });
+  } catch (_) { /* sign out locally anyway */ }
   localStorage.removeItem('mma_token');
   localStorage.removeItem('mma_email');
-  window.location.href = 'login.html';
+  window.location.href = 'index.html';
 });
 
 async function loadDashboard() {

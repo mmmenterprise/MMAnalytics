@@ -3,6 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from datetime import datetime, timedelta
 from typing import Optional
+import secrets
 from pydantic import BaseModel
 
 from database import get_db, engine, Base, settings
@@ -27,6 +28,25 @@ def _add_missing_columns():
                     conn.execute(text(f"CREATE INDEX IF NOT EXISTS ix_{table}_{name} ON {table} ({name})"))
 
 _add_missing_columns()
+
+def _copy_existing_logins():
+    """One-time move of the old single login per account (users.email / password_hash)
+    into dashboard_users, so nobody is locked out."""
+    from database import SessionLocal
+    db = SessionLocal()
+    try:
+        for account in db.query(models.User).filter(models.User.email.isnot(None)):
+            email = (account.email or "").strip().lower()
+            if not email or db.query(models.DashboardUser).filter_by(email=email).first():
+                continue
+            db.add(models.DashboardUser(user_id=account.user_id, email=email,
+                                        password_hash=account.password_hash,
+                                        password_set_at=datetime.utcnow() if account.password_hash else None))
+        db.commit()
+    finally:
+        db.close()
+
+_copy_existing_logins()
 
 app = FastAPI(title="MMA Server", version="0.1.0")
 
@@ -58,24 +78,214 @@ def get_current_user(authorization: Optional[str] = Header(None), db: Session = 
 # ---------------------------------------------------------------------------
 # Login (for dashboard)
 # ---------------------------------------------------------------------------
+import logging as _logging
+import smtplib
+import ssl
+from email.message import EmailMessage
+from fastapi import BackgroundTasks, Request
+
+auth_log = _logging.getLogger("mma.auth")
+MIN_PASSWORD_LENGTH = 8
+PASSWORD_LINK_SENT = ("If that email address has dashboard access, we've sent it a link to set "
+                      "your password. The link works for {minutes} minutes.")
+
+
+def _norm_email(value):
+    email = str(value or "").strip().lower()
+    return email if "@" in email and "." in email.split("@")[-1] else None
+
+
+def _new_session(db, dash_user):
+    plain = secrets.token_urlsafe(48)
+    db.add(models.DashboardSession(
+        token_hash=security.hash_api_key(plain),
+        dashboard_user_id=dash_user.id,
+        expires_at=datetime.utcnow() + timedelta(days=settings.session_days),
+    ))
+    return plain
+
+
+def _session_from_header(authorization, db):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Please sign in")
+    token_hash = security.hash_api_key(authorization.split(" ", 1)[1])
+    row = db.query(models.DashboardSession, models.DashboardUser).join(
+        models.DashboardUser, models.DashboardUser.id == models.DashboardSession.dashboard_user_id
+    ).filter(models.DashboardSession.token_hash == token_hash).first()
+    if not row:
+        raise HTTPException(status_code=401, detail="Your session has ended. Please sign in again.")
+    session, dash_user = row
+    if session.expires_at < datetime.utcnow() or not dash_user.active:
+        raise HTTPException(status_code=401, detail="Your session has ended. Please sign in again.")
+    return session, dash_user
+
+
+def get_dashboard_user(authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    """Dependency for dashboard endpoints: returns the signed-in person's account."""
+    _, dash_user = _session_from_header(authorization, db)
+    account = db.query(models.User).filter(models.User.user_id == dash_user.user_id).first()
+    if not account:
+        raise HTTPException(status_code=401, detail="Account not found")
+    return account
+
+
+def _send_password_email(to_email, link, first_time):
+    if not settings.smtp_host or not settings.smtp_user:
+        auth_log.error("Password email to %s not sent: SMTP settings are missing", to_email)
+        return
+    sender = settings.smtp_from or settings.smtp_user
+    msg = EmailMessage()
+    msg["From"] = f"M&M RPro Analytics <{sender}>"
+    msg["To"] = to_email
+    msg["Subject"] = ("Set your M&M RPro Analytics password" if first_time
+                      else "Reset your M&M RPro Analytics password")
+    msg.set_content(
+        f"Hello,\n\n"
+        f"Someone asked to {'set' if first_time else 'reset'} the password for the "
+        f"M&M RPro Analytics dashboard account {to_email}.\n\n"
+        f"To choose a password, open this link within {settings.password_reset_minutes} minutes:\n\n"
+        f"{link}\n\n"
+        f"If you didn't ask for this, you can ignore this email; your password won't change.\n\n"
+        f"M&M RPro Analytics\n"
+    )
+    try:
+        ctx = ssl.create_default_context()
+        if settings.smtp_port == 465:
+            server = smtplib.SMTP_SSL(settings.smtp_host, settings.smtp_port, context=ctx, timeout=30)
+        else:
+            server = smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=30)
+            server.starttls(context=ctx)
+        with server:
+            server.login(settings.smtp_user, settings.smtp_password)
+            server.send_message(msg)
+        auth_log.info("Password email sent to %s", to_email)
+    except Exception:
+        auth_log.exception("Password email to %s failed", to_email)
+
+
 class LoginRequest(BaseModel):
     email: str
     password: str
 
+
+class PasswordLinkRequest(BaseModel):
+    email: str
+
+
+class PasswordSetRequest(BaseModel):
+    token: str
+    password: str
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
+def _check_new_password(password):
+    if len(password or "") < MIN_PASSWORD_LENGTH:
+        raise HTTPException(status_code=400,
+                            detail=f"Password must be at least {MIN_PASSWORD_LENGTH} characters.")
+
+
 @app.post("/login")
 def login(payload: LoginRequest, db: Session = Depends(get_db)):
-    user = db.query(models.User).filter(models.User.email == payload.email).first()
-    if not user or not user.password_hash:
-        raise HTTPException(status_code=401, detail="Invalid email or password")
-    if not security.verify_password(payload.password, user.password_hash):
+    email = _norm_email(payload.email)
+    dash_user = db.query(models.DashboardUser).filter(
+        models.DashboardUser.email == email, models.DashboardUser.active.is_(True)
+    ).first() if email else None
+    if not dash_user or not dash_user.password_hash or \
+            not security.verify_password(payload.password, dash_user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password")
 
-    # Issue a fresh long-term token for the session
-    plain_token = security.create_long_term_token(user.user_id)
-    user.api_key_hash = security.hash_api_key(plain_token)
+    token = _new_session(db, dash_user)
+    db.commit()
+    return {"status": "ok", "token": token, "email": dash_user.email}
+
+
+@app.post("/logout")
+def logout(authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    try:
+        session, _ = _session_from_header(authorization, db)
+        db.delete(session)
+        db.commit()
+    except HTTPException:
+        pass
+    return {"status": "ok"}
+
+
+@app.post("/password/request")
+def password_request(payload: PasswordLinkRequest, background: BackgroundTasks, db: Session = Depends(get_db)):
+    """Email a set/reset-password link. Always gives the same answer, so it can't be
+    used to find out which emails have accounts."""
+    answer = {"status": "ok",
+              "message": PASSWORD_LINK_SENT.format(minutes=settings.password_reset_minutes)}
+    email = _norm_email(payload.email)
+    if not email:
+        return answer
+    dash_user = db.query(models.DashboardUser).filter(
+        models.DashboardUser.email == email, models.DashboardUser.active.is_(True)
+    ).first()
+    if not dash_user:
+        auth_log.info("Password link requested for unknown email %s", email)
+        return answer
+
+    now = datetime.utcnow()
+    if dash_user.reset_sent_at and now - dash_user.reset_sent_at < timedelta(seconds=60):
+        return answer  # one email a minute per person
+
+    plain = secrets.token_urlsafe(32)
+    dash_user.reset_token_hash = security.hash_api_key(plain)
+    dash_user.reset_expires_at = now + timedelta(minutes=settings.password_reset_minutes)
+    dash_user.reset_sent_at = now
+    first_time = dash_user.password_hash is None
     db.commit()
 
-    return {"status": "ok", "token": plain_token}
+    link = f"{settings.frontend_url.rstrip('/')}/set-password.html?token={plain}"
+    background.add_task(_send_password_email, dash_user.email, link, first_time)
+    return answer
+
+
+@app.post("/password/set")
+def password_set(payload: PasswordSetRequest, db: Session = Depends(get_db)):
+    dash_user = db.query(models.DashboardUser).filter(
+        models.DashboardUser.reset_token_hash == security.hash_api_key(payload.token or "")
+    ).first()
+    if not dash_user or not dash_user.active or not dash_user.reset_expires_at \
+            or dash_user.reset_expires_at < datetime.utcnow():
+        raise HTTPException(status_code=400,
+                            detail="This link is invalid or has expired. Please request a new one.")
+    _check_new_password(payload.password)
+
+    dash_user.password_hash = security.hash_password(payload.password)
+    dash_user.password_set_at = datetime.utcnow()
+    dash_user.reset_token_hash = None
+    dash_user.reset_expires_at = None
+    # Sign out everywhere else, then sign in here.
+    db.query(models.DashboardSession).filter(
+        models.DashboardSession.dashboard_user_id == dash_user.id).delete()
+    token = _new_session(db, dash_user)
+    db.commit()
+    return {"status": "ok", "token": token, "email": dash_user.email}
+
+
+@app.post("/password/change")
+def password_change(payload: PasswordChangeRequest, authorization: Optional[str] = Header(None),
+                    db: Session = Depends(get_db)):
+    session, dash_user = _session_from_header(authorization, db)
+    if not dash_user.password_hash or \
+            not security.verify_password(payload.current_password, dash_user.password_hash):
+        raise HTTPException(status_code=400, detail="Your current password is incorrect.")
+    _check_new_password(payload.new_password)
+
+    dash_user.password_hash = security.hash_password(payload.new_password)
+    dash_user.password_set_at = datetime.utcnow()
+    # Keep this browser signed in; sign out all others.
+    db.query(models.DashboardSession).filter(
+        models.DashboardSession.dashboard_user_id == dash_user.id,
+        models.DashboardSession.id != session.id).delete()
+    db.commit()
+    return {"status": "ok"}
 
 # ---------------------------------------------------------------------------
 # Dashboard endpoints
@@ -91,7 +301,7 @@ def _period_cutoff(period: str):
     return now - timedelta(days=7)  # default 7d
 
 @app.get("/dashboard/stores")
-def dashboard_stores(user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+def dashboard_stores(user: models.User = Depends(get_dashboard_user), db: Session = Depends(get_db)):
     stores = db.query(models.Store.storecode, models.Store.storename, models.Store.storesid).filter(
         models.Store.user_id == user.user_id
     ).all()
@@ -101,7 +311,7 @@ def dashboard_stores(user: models.User = Depends(get_current_user), db: Session 
 def dashboard_summary(
     period: str = "7d",
     store: str = "all",
-    user: models.User = Depends(get_current_user),
+    user: models.User = Depends(get_dashboard_user),
     db: Session = Depends(get_db)
 ):
     from sqlalchemy import func
@@ -183,7 +393,7 @@ def dashboard_sales_chart(
     metric: str = "sold_p",
     include_last_year: bool = False,
     store: str = "all",
-    user: models.User = Depends(get_current_user),
+    user: models.User = Depends(get_dashboard_user),
     db: Session = Depends(get_db)
 ):
     from sqlalchemy import func
@@ -327,7 +537,7 @@ def _calc_inventory_metrics(metric, cutoff, user, db):
 def dashboard_items(
     period: str = "7d",
     store: str = "all",
-    user: models.User = Depends(get_current_user),
+    user: models.User = Depends(get_dashboard_user),
     db: Session = Depends(get_db)
 ):
     from sqlalchemy import func
@@ -407,7 +617,7 @@ def dashboard_items(
     return results[:100]
 
 @app.get("/dashboard/recommendations")
-def dashboard_recommendations(user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+def dashboard_recommendations(user: models.User = Depends(get_dashboard_user), db: Session = Depends(get_db)):
     from sqlalchemy import func
 
     # Low on-hand items (qty <= 5), with item description and store name
@@ -611,7 +821,7 @@ def _call_claude(client, model, system, messages):
 
 
 @app.post("/ask")
-def ask_ai(payload: AskRequest, user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+def ask_ai(payload: AskRequest, user: models.User = Depends(get_dashboard_user), db: Session = Depends(get_db)):
     question = payload.question.strip()
     if not question:
         return {"answer": "Please type a question."}
@@ -1202,34 +1412,65 @@ def _handle_adjustments(payload, user, db):
     _load_documents(models.Adjustment, payload, user, db, date_field="adjdate", qty_field="deltaqty")
 
 def _handle_logins(payload, user, db):
+    """The uploader sends the list of people (email addresses) who may use the dashboard.
+    Passwords are no longer uploaded: each person sets their own on the web site.
+
+    Accepted row formats: {"logins": [{"username": ...} or {"email": ...} or "a@b.com"]},
+    {"email": ...}, {"username": ...}, or a plain "a@b.com" string. Any password
+    fields are ignored. Emails left out of the upload lose dashboard access."""
     # claudeKey / claudeModel live on the payload itself
     if payload.claudeKey:
         user.claude_key_encrypted = security.encrypt_claude_key(payload.claudeKey)
     if payload.claudeModel:
         user.claude_model = payload.claudeModel
 
+    emails = []
+    def collect(item):
+        if isinstance(item, str):
+            emails.append(item)
+        elif isinstance(item, dict):
+            for key in ("email", "username"):
+                if item.get(key):
+                    emails.append(item[key])
+            for nested in item.get("logins") or []:
+                collect(nested)
+            # Older uploaders sent the Claude settings on a row
+            if item.get("claudeKey"):
+                user.claude_key_encrypted = security.encrypt_claude_key(item["claudeKey"])
+            if item.get("claudeModel"):
+                user.claude_model = item["claudeModel"]
     for row in payload.data or []:
-        # Nested format: {"logins": [{"username": "...", "password": "..."}]}
-        logins = row.get("logins") or []
-        for login in logins:
-            username = login.get("username") or login.get("email")
-            password = login.get("password")
-            if username:
-                user.email = str(username).rstrip("=")
-            if password:
-                user.password_hash = security.hash_password(str(password).rstrip("="))
+        collect(row)
 
-        # Flat format fallback
-        if row.get("email"):
-            user.email = str(row.get("email")).rstrip("=")
-        if row.get("password"):
-            user.password_hash = security.hash_password(str(row.get("password")).rstrip("="))
+    wanted = set()
+    for raw in emails:
+        email = _norm_email(str(raw).rstrip("="))
+        if email:
+            wanted.add(email)
+        else:
+            auth_log.warning("Logins upload for %s: ignored invalid email %r", user.user_id, raw)
 
-        # Also check row-level claude fields just in case
-        if row.get("claudeKey"):
-            user.claude_key_encrypted = security.encrypt_claude_key(row.get("claudeKey"))
-        if row.get("claudeModel"):
-            user.claude_model = row.get("claudeModel")
+    for email in wanted:
+        existing = db.query(models.DashboardUser).filter_by(email=email).first()
+        if not existing:
+            db.add(models.DashboardUser(user_id=user.user_id, email=email, active=True))
+        elif existing.user_id != user.user_id:
+            auth_log.warning("Logins upload for %s: %s already belongs to account %s; skipped",
+                             user.user_id, email, existing.user_id)
+        else:
+            existing.active = True
+
+    # Anyone no longer in the list loses access (only when the upload listed someone,
+    # so an empty or broken upload can't lock everybody out).
+    if wanted:
+        for dash_user in db.query(models.DashboardUser).filter(
+                models.DashboardUser.user_id == user.user_id,
+                models.DashboardUser.active.is_(True)):
+            if dash_user.email not in wanted:
+                dash_user.active = False
+                dash_user.reset_token_hash = None
+                db.query(models.DashboardSession).filter(
+                    models.DashboardSession.dashboard_user_id == dash_user.id).delete()
 
 @app.get("/health")
 def health():
