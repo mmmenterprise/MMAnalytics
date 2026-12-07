@@ -7,7 +7,7 @@ class Settings(BaseSettings):
     secret_key: str = "change-me-in-production-use-env"
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 60 * 24 * 30  # 30 days for long-term tokens
-    onboarding_token_expire_minutes: int = 30
+    onboard_token: str = ""   # ONBOARD_TOKEN: shared secret the uploader sends to /onboard
     encryption_key: str = "change-me-32-byte-key-for-fernet!!"  # must be url-safe base64 32 bytes in prod
 
     # Dashboard sign-in

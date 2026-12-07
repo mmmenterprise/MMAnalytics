@@ -1078,17 +1078,19 @@ def _execute_tool(name, inputs, user, db):
 # ---------------------------------------------------------------------------
 # Onboarding
 # ---------------------------------------------------------------------------
-@app.get("/onboard/token", response_model=schemas.OnboardTokenResponse)
-def get_onboarding_token(db: Session = Depends(get_db)):
-    token = security.create_onboarding_token()
-    expires = datetime.utcnow() + timedelta(minutes=settings.onboarding_token_expire_minutes)
-    db_token = models.OnboardingToken(token=token, expires_at=expires)
-    db.add(db_token)
-    db.commit()
-    return {"token": token, "expires_in": settings.onboarding_token_expire_minutes * 60}
-
 @app.post("/onboard", response_model=schemas.StandardResponse)
-def onboard(payload: schemas.OnboardPayload, db: Session = Depends(get_db)):
+def onboard(payload: schemas.OnboardPayload, authorization: Optional[str] = Header(None),
+            db: Session = Depends(get_db)):
+    """Create or update an account (userID) and return its upload token.
+
+    The caller must send "Authorization: Bearer <ONBOARD_TOKEN>" (set on Render).
+    Each call issues a new upload token and replaces any earlier one for that userID."""
+    if not settings.onboard_token:
+        raise HTTPException(status_code=503, detail="Onboarding is not configured on the server")
+    sent = authorization.split(" ", 1)[1] if authorization and authorization.startswith("Bearer ") else ""
+    if not secrets.compare_digest(sent.encode(), settings.onboard_token.encode()):
+        raise HTTPException(status_code=401, detail="Invalid onboarding token")
+
     user = db.query(models.User).filter(models.User.user_id == payload.userID).first()
     if not user:
         user = models.User(user_id=payload.userID)
