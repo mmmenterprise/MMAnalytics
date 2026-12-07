@@ -7,10 +7,6 @@ class StandardResponse(BaseModel):
     token: Optional[str] = None
     message: Optional[str] = None
 
-class OnboardTokenResponse(BaseModel):
-    token: str
-    expires_in: int
-
 class UploadPayload(BaseModel):
     userID: str
     uploadType: str

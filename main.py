@@ -14,40 +14,6 @@ import security
 # Create tables
 Base.metadata.create_all(bind=engine)
 
-def _add_missing_columns():
-    """create_all() doesn't add columns to tables that already exist, so add new ones here."""
-    from sqlalchemy import inspect, text
-    new_columns = {"open_pos": [("upload_time", "VARCHAR(50)")]}
-    insp = inspect(engine)
-    with engine.begin() as conn:
-        for table, cols in new_columns.items():
-            existing = {c["name"] for c in insp.get_columns(table)}
-            for name, ddl in cols:
-                if name not in existing:
-                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
-                    conn.execute(text(f"CREATE INDEX IF NOT EXISTS ix_{table}_{name} ON {table} ({name})"))
-
-_add_missing_columns()
-
-def _copy_existing_logins():
-    """One-time move of the old single login per account (users.email / password_hash)
-    into dashboard_users, so nobody is locked out."""
-    from database import SessionLocal
-    db = SessionLocal()
-    try:
-        for account in db.query(models.User).filter(models.User.email.isnot(None)):
-            email = (account.email or "").strip().lower()
-            if not email or db.query(models.DashboardUser).filter_by(email=email).first():
-                continue
-            db.add(models.DashboardUser(user_id=account.user_id, email=email,
-                                        password_hash=account.password_hash,
-                                        password_set_at=datetime.utcnow() if account.password_hash else None))
-        db.commit()
-    finally:
-        db.close()
-
-_copy_existing_logins()
-
 app = FastAPI(title="MMA Server", version="0.1.0")
 
 app.add_middleware(
@@ -1260,17 +1226,16 @@ def _handle_open_pos(payload, user, db):
 
     merged = {}
     for row in payload.data or []:
-        storesid = row.get("storesid") or row.get("qtystoresid")
-        itemsid = row.get("itemsid") or row.get("sid")  # item SID ("sid" from older uploaders)
+        storesid = row.get("storesid")
+        itemsid = row.get("itemsid")
         key = (str(row.get("po_number")), str(itemsid), str(storesid))
-        raw_qty = row["qty_on_order"] if row.get("qty_on_order") is not None else row.get("qtyqty")
-        qty = _to_decimal(raw_qty) or 0
+        qty = _to_decimal(row.get("qty_on_order")) or 0
         if key not in merged:
             merged[key] = dict(
                 user_id=user.user_id,
                 sid=itemsid,
                 storesid=storesid,
-                sbssid=row.get("sbssid") or row.get("qtysbssid"),
+                sbssid=row.get("sbssid"),
                 qty_on_order=qty,
                 po_number=row.get("po_number"),
                 upload_time=snapshot,
@@ -1343,39 +1308,24 @@ def _parse_upload_datetime(value):
     except Exception:
         return None
 
-def _doc_sid(row):
-    """Document SID of a receiving / transfer / adjustment document."""
-    return row.get("docsid") or row.get("doc_sid") or row.get("docSid")
-
 def _load_documents(model, payload, user, db, date_field, qty_field):
     """Load receiving / transfer / adjustment documents so that re-sending a
     document replaces it instead of duplicating it.
 
-    Expected format: one entry per document, with its lines in "items":
+    Format: one entry per document, with its lines in "items":
       {"docsid", "storesid", "sbssid", <date_field>, "items": [{"itemsid", <qty_field>, "cost"}]}
-    The old flat format (one entry per line, no "items") is still accepted.
 
     Every document in the upload has its existing lines deleted before the new
     lines are inserted. If a document appears more than once in the same upload,
-    the last copy wins. Lines without a docsid are just added.
+    the last copy wins. Entries without a docsid or an items list are skipped.
     """
-    docs = {}       # docsid -> list of line dicts (header fields merged in)
-    loose = []      # lines with no docsid
+    docs = {}  # docsid -> document entry
     for entry in payload.data or []:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or not entry.get("docsid") or not isinstance(entry.get("items"), list):
+            logger.warning("%s upload for %s: skipped entry without docsid/items: %.200r",
+                           payload.uploadType, user.user_id, entry)
             continue
-        header = {k: v for k, v in entry.items() if k != "items"}
-        lines = entry.get("items")
-        lines = [dict(header, **line) for line in lines] if isinstance(lines, list) else [header]
-        doc_sid = _doc_sid(header)
-        if doc_sid:
-            doc_sid = str(doc_sid)
-            if isinstance(entry.get("items"), list):
-                docs[doc_sid] = lines                      # whole document: last copy wins
-            else:
-                docs.setdefault(doc_sid, []).extend(lines)  # flat format: one line per entry
-        else:
-            loose.extend(lines)
+        docs[str(entry["docsid"])] = entry
 
     if docs:
         db.query(model).filter(
@@ -1386,23 +1336,18 @@ def _load_documents(model, payload, user, db, date_field, qty_field):
     def text(value):
         return str(value).strip() or None if value is not None else None
 
-    def add(line, doc_sid):
-        db.add(model(**{
-            "user_id": user.user_id,
-            "doc_sid": doc_sid,
-            "itemsid": text(line.get("itemsid")),
-            "storesid": text(line.get("storesid")),
-            "sbssid": text(line.get("sbssid")),
-            qty_field: _to_decimal(line.get(qty_field)) or 0,  # empty quantity = 0
-            "cost": _to_decimal(line.get("cost")),
-            date_field: _parse_upload_datetime(line.get(date_field)),
-        }))
-
-    for doc_sid, lines in docs.items():
-        for line in lines:
-            add(line, doc_sid)
-    for line in loose:
-        add(line, line.get("sid"))
+    for doc_sid, doc in docs.items():
+        for line in doc["items"]:
+            db.add(model(**{
+                "user_id": user.user_id,
+                "doc_sid": doc_sid,
+                "itemsid": text(line.get("itemsid")),
+                "storesid": text(doc.get("storesid")),
+                "sbssid": text(doc.get("sbssid")),
+                qty_field: _to_decimal(line.get(qty_field)) or 0,  # empty quantity = 0
+                "cost": _to_decimal(line.get("cost")),
+                date_field: _parse_upload_datetime(doc.get(date_field)),
+            }))
 
 def _handle_receiving(payload, user, db):
     _load_documents(models.Receiving, payload, user, db, date_field="recvdate", qty_field="qty")
@@ -1414,43 +1359,19 @@ def _handle_adjustments(payload, user, db):
     _load_documents(models.Adjustment, payload, user, db, date_field="adjdate", qty_field="deltaqty")
 
 def _handle_logins(payload, user, db):
-    """The uploader sends the list of people (email addresses) who may use the dashboard.
-    Passwords are no longer uploaded: each person sets their own on the web site.
-
-    Accepted row formats: {"logins": [{"username": ...} or {"email": ...} or "a@b.com"]},
-    {"email": ...}, {"username": ...}, or a plain "a@b.com" string. Any password
-    fields are ignored. Emails left out of the upload lose dashboard access."""
-    # claudeKey / claudeModel live on the payload itself
-    if payload.claudeKey:
-        user.claude_key_encrypted = security.encrypt_claude_key(payload.claudeKey)
-    if payload.claudeModel:
-        user.claude_model = payload.claudeModel
-
-    emails = []
-    def collect(item):
-        if isinstance(item, str):
-            emails.append(item)
-        elif isinstance(item, dict):
-            for key in ("email", "username"):
-                if item.get(key):
-                    emails.append(item[key])
-            for nested in item.get("logins") or []:
-                collect(nested)
-            # Older uploaders sent the Claude settings on a row
-            if item.get("claudeKey"):
-                user.claude_key_encrypted = security.encrypt_claude_key(item["claudeKey"])
-            if item.get("claudeModel"):
-                user.claude_model = item["claudeModel"]
-    for row in payload.data or []:
-        collect(row)
-
+    """The uploader sends the list of people (email addresses) who may use the dashboard:
+      "data": [{"logins": [{"username": "a@b.com"}, ...]}]
+    Each person sets their own password on the web site. Emails left out of the
+    upload lose dashboard access (an upload listing nobody changes nothing)."""
     wanted = set()
-    for raw in emails:
-        email = _norm_email(str(raw).rstrip("="))
-        if email:
-            wanted.add(email)
-        else:
-            auth_log.warning("Logins upload for %s: ignored invalid email %r", user.user_id, raw)
+    for row in payload.data or []:
+        for login in (row.get("logins") or []) if isinstance(row, dict) else []:
+            raw = login.get("username") or login.get("email") if isinstance(login, dict) else None
+            email = _norm_email(raw)
+            if email:
+                wanted.add(email)
+            else:
+                auth_log.warning("Logins upload for %s: ignored invalid entry %r", user.user_id, login)
 
     for email in wanted:
         existing = db.query(models.DashboardUser).filter_by(email=email).first()
@@ -1462,8 +1383,6 @@ def _handle_logins(payload, user, db):
         else:
             existing.active = True
 
-    # Anyone no longer in the list loses access (only when the upload listed someone,
-    # so an empty or broken upload can't lock everybody out).
     if wanted:
         for dash_user in db.query(models.DashboardUser).filter(
                 models.DashboardUser.user_id == user.user_id,

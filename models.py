@@ -8,19 +8,11 @@ class User(Base):
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(String(50), unique=True, index=True, nullable=False)  # Retail Pro userID
     storecode = Column(String(10), nullable=True)  # store code from onboard
-    email = Column(String(255), unique=True, index=True, nullable=True)
-    password_hash = Column(String(255), nullable=True)
     api_key_hash = Column(String(255), nullable=True)  # hash of the long-term Bearer token
     claude_key_encrypted = Column(Text, nullable=True)
     claude_model = Column(String(100), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
-
-class OnboardingToken(Base):
-    __tablename__ = "onboarding_tokens"
-    token = Column(String(128), primary_key=True)
-    expires_at = Column(DateTime, nullable=False)
-    used = Column(Boolean, default=False)
 
 class Subsidiary(Base):
     __tablename__ = "subsidiaries"

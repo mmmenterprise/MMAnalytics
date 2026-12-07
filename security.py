@@ -24,9 +24,6 @@ def create_long_term_token(user_id: str) -> str:
 def hash_api_key(api_key: str) -> str:
     return hashlib.sha256(api_key.encode()).hexdigest()
 
-def create_onboarding_token() -> str:
-    return secrets.token_urlsafe(32)
-
 # Encryption for Claude keys
 def get_fernet() -> Fernet:
     # Derive a proper Fernet key from the settings string
