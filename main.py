@@ -256,6 +256,11 @@ def password_change(payload: PasswordChangeRequest, authorization: Optional[str]
 # ---------------------------------------------------------------------------
 # Dashboard endpoints
 # ---------------------------------------------------------------------------
+def _store_sid(store):
+    """The store drop-down sends a store SID, or "all"."""
+    store = (store or "").strip()
+    return None if store.lower() in ("", "all") else store
+
 def _period_cutoff(period: str):
     now = datetime.utcnow()
     if period == "30d":
@@ -282,21 +287,28 @@ def dashboard_summary(
 ):
     from sqlalchemy import func
     cutoff = _period_cutoff(period)
+    store_sid = _store_sid(store)
+
+    def sales_store(q):
+        return q.filter(models.SalesDocument.storesid == store_sid) if store_sid else q
+
+    def inv_store(q):
+        return q.filter(models.Inventory.qtystoresid == store_sid) if store_sid else q
 
     # Sales aggregates for the period (including COGS from lines)
-    sales_q = db.query(
+    sales_q = sales_store(db.query(
         func.coalesce(func.sum(models.SalesDocument.sold_qty), 0),
         func.coalesce(func.sum(models.SalesDocument.transaction_total_amt), 0)
     ).filter(
         models.SalesDocument.user_id == user.user_id,
         models.SalesDocument.created_datetime >= cutoff
-    ).first()
+    )).first()
 
     sold_qty = float(sales_q[0] or 0)
     sold_p = float(sales_q[1] or 0)
 
     # COGS from sales lines
-    cogs = db.query(
+    cogs = sales_store(db.query(
         func.coalesce(func.sum(models.SalesLine.quantity * models.SalesLine.cost), 0)
     ).join(
         models.SalesDocument,
@@ -305,24 +317,24 @@ def dashboard_summary(
     ).filter(
         models.SalesLine.user_id == user.user_id,
         models.SalesDocument.created_datetime >= cutoff
-    ).scalar() or 0
+    )).scalar() or 0
     cogs = float(cogs)
     gross_margin = sold_p - cogs
 
     # Inventory totals (current on-hand)
-    inv_q = db.query(
+    inv_q = inv_store(db.query(
         func.coalesce(func.sum(models.Inventory.qtyqty), 0)
-    ).filter(models.Inventory.user_id == user.user_id).scalar() or 0
+    ).filter(models.Inventory.user_id == user.user_id)).scalar() or 0
     on_hand_qty = float(inv_q)
 
     # Approximate inventory cost (on-hand * item cost)
-    inv_cost = db.query(
+    inv_cost = inv_store(db.query(
         func.coalesce(func.sum(models.Inventory.qtyqty * models.Item.cost), 0)
     ).join(
         models.Item,
         (models.Item.user_id == models.Inventory.user_id) &
         (models.Item.sid == models.Inventory.sid)
-    ).filter(models.Inventory.user_id == user.user_id).scalar() or 0
+    ).filter(models.Inventory.user_id == user.user_id)).scalar() or 0
     inv_cost = float(inv_cost)
 
     # Metrics
@@ -331,15 +343,15 @@ def dashboard_summary(
     stock_sales = (on_hand_qty / sold_qty) if sold_qty else 0
     sell_thru = (sold_qty / (sold_qty + on_hand_qty) * 100) if (sold_qty + on_hand_qty) else 0
 
-    stockout_risks = db.query(func.count(models.Inventory.id)).filter(
+    stockout_risks = inv_store(db.query(func.count(models.Inventory.id)).filter(
         models.Inventory.user_id == user.user_id,
         models.Inventory.qtyqty <= 2
-    ).scalar() or 0
+    )).scalar() or 0
 
-    excess_inventory = db.query(func.count(models.Inventory.id)).filter(
+    excess_inventory = inv_store(db.query(func.count(models.Inventory.id)).filter(
         models.Inventory.user_id == user.user_id,
         models.Inventory.qtyqty >= 50
-    ).scalar() or 0
+    )).scalar() or 0
 
     return {
         "period": period,
@@ -372,13 +384,16 @@ def dashboard_sales_chart(
             else:
                 agg = func.coalesce(func.sum(models.SalesDocument.transaction_total_amt), 0)
 
-            current = db.query(
+            q = db.query(
                 func.date(models.SalesDocument.created_datetime).label("day"),
                 agg
             ).filter(
                 models.SalesDocument.user_id == user.user_id,
                 models.SalesDocument.created_datetime >= cutoff
-            ).group_by(func.date(models.SalesDocument.created_datetime)).order_by("day").all()
+            )
+            if _store_sid(store):
+                q = q.filter(models.SalesDocument.storesid == _store_sid(store))
+            current = q.group_by(func.date(models.SalesDocument.created_datetime)).order_by("day").all()
 
             return {
                 "metric": metric,
@@ -386,40 +401,44 @@ def dashboard_sales_chart(
             }
 
         # Inventory-based metrics
-        return _calc_inventory_metrics(metric, cutoff, user, db)
+        return _calc_inventory_metrics(metric, cutoff, user, db, _store_sid(store))
     except Exception as e:
         return {"metric": metric, "current": [], "error": str(e)}
 
-def _calc_inventory_metrics(metric, cutoff, user, db):
+def _calc_inventory_metrics(metric, cutoff, user, db, store_sid=None):
     from sqlalchemy import func
-    current_oh = db.query(func.coalesce(func.sum(models.Inventory.qtyqty), 0)).filter(
+
+    def by_store(q, col):
+        return q.filter(col == store_sid) if store_sid else q
+
+    current_oh = by_store(db.query(func.coalesce(func.sum(models.Inventory.qtyqty), 0)).filter(
         models.Inventory.user_id == user.user_id
-    ).scalar() or 0
+    ), models.Inventory.qtystoresid).scalar() or 0
     current_oh = float(current_oh)
 
     # Get daily sales with cost for GM
-    daily_sales = db.query(
+    daily_sales = by_store(db.query(
         func.date(models.SalesDocument.created_datetime).label("day"),
         func.coalesce(func.sum(models.SalesDocument.sold_qty), 0),
         func.coalesce(func.sum(models.SalesDocument.transaction_total_amt), 0)
     ).filter(
         models.SalesDocument.user_id == user.user_id,
         models.SalesDocument.created_datetime >= cutoff
-    ).group_by(func.date(models.SalesDocument.created_datetime)).all()
+    ), models.SalesDocument.storesid).group_by(func.date(models.SalesDocument.created_datetime)).all()
     sales_by_day = {str(r[0]): {"qty": float(r[1]), "amt": float(r[2])} for r in daily_sales}
 
     # Daily COGS from sales lines
-    daily_cogs = db.query(
+    daily_cogs = by_store(db.query(
         func.date(models.SalesDocument.created_datetime).label("day"),
         func.coalesce(func.sum(models.SalesLine.quantity * models.SalesLine.cost), 0)
-    ).join(
+    ).select_from(models.SalesLine).join(
         models.SalesDocument,
         (models.SalesDocument.user_id == models.SalesLine.user_id) &
         (models.SalesDocument.sid == models.SalesLine.document_sid)
     ).filter(
         models.SalesLine.user_id == user.user_id,
         models.SalesDocument.created_datetime >= cutoff
-    ).group_by(func.date(models.SalesDocument.created_datetime)).all()
+    ), models.SalesDocument.storesid).group_by(func.date(models.SalesDocument.created_datetime)).all()
     cogs_by_day = {str(r[0]): float(r[1]) for r in daily_cogs}
 
     # Average item cost for inventory valuation
@@ -437,7 +456,7 @@ def _calc_inventory_metrics(metric, cutoff, user, db):
     ).filter(
         models.Receiving.user_id == user.user_id,
         models.Receiving.recvdate >= cutoff
-    ).group_by(func.date(models.Receiving.recvdate)).all()
+    ).filter(*([models.Receiving.storesid == store_sid] if store_sid else [])).group_by(func.date(models.Receiving.recvdate)).all()
     recv_by_day = {str(r[0]): float(r[1]) for r in daily_recv}
 
     # Get daily transfers out
@@ -447,7 +466,7 @@ def _calc_inventory_metrics(metric, cutoff, user, db):
     ).filter(
         models.Transfer.user_id == user.user_id,
         models.Transfer.transdate >= cutoff
-    ).group_by(func.date(models.Transfer.transdate)).all()
+    ).filter(*([models.Transfer.storesid == store_sid] if store_sid else [])).group_by(func.date(models.Transfer.transdate)).all()
     trans_by_day = {str(r[0]): float(r[1]) for r in daily_trans}
 
     # Get daily adjustments
@@ -457,7 +476,7 @@ def _calc_inventory_metrics(metric, cutoff, user, db):
     ).filter(
         models.Adjustment.user_id == user.user_id,
         models.Adjustment.adjdate >= cutoff
-    ).group_by(func.date(models.Adjustment.adjdate)).all()
+    ).filter(*([models.Adjustment.storesid == store_sid] if store_sid else [])).group_by(func.date(models.Adjustment.adjdate)).all()
     adj_by_day = {str(r[0]): float(r[1]) for r in daily_adj}
 
     # Build daily on-hand by working backward from current
@@ -508,10 +527,12 @@ def dashboard_items(
 ):
     from sqlalchemy import func
     cutoff = _period_cutoff(period)
+    store_sid = _store_sid(store)
 
-    # Per-item sales in period (with actual cost)
-    sales_by_item = db.query(
+    # Per-item, per-store sales in period (with actual cost)
+    sales_q = db.query(
         models.SalesLine.invn_sbs_item_sid,
+        models.SalesDocument.storesid,
         func.coalesce(func.sum(models.SalesLine.quantity), 0).label("sold_qty"),
         func.coalesce(func.sum(models.SalesLine.quantity * models.SalesLine.price), 0).label("sold_p"),
         func.coalesce(func.sum(models.SalesLine.quantity * models.SalesLine.cost), 0).label("cogs")
@@ -522,9 +543,13 @@ def dashboard_items(
     ).filter(
         models.SalesLine.user_id == user.user_id,
         models.SalesDocument.created_datetime >= cutoff
-    ).group_by(models.SalesLine.invn_sbs_item_sid).all()
+    )
+    if store_sid:
+        sales_q = sales_q.filter(models.SalesDocument.storesid == store_sid)
+    sales_by_item = sales_q.group_by(models.SalesLine.invn_sbs_item_sid, models.SalesDocument.storesid).all()
 
-    sales_map = {r[0]: {"sold_qty": float(r[1] or 0), "sold_p": float(r[2] or 0), "cogs": float(r[3] or 0)} for r in sales_by_item}
+    sales_map = {(r[0], r[1]): {"sold_qty": float(r[2] or 0), "sold_p": float(r[3] or 0), "cogs": float(r[4] or 0)}
+                 for r in sales_by_item}
 
     # Inventory + item info
     inv_rows = db.query(
@@ -543,12 +568,13 @@ def dashboard_items(
         (models.Store.user_id == models.Inventory.user_id) &
         (models.Store.storesid == models.Inventory.qtystoresid)
     ).filter(
-        models.Inventory.user_id == user.user_id
+        models.Inventory.user_id == user.user_id,
+        *([models.Inventory.qtystoresid == store_sid] if store_sid else [])
     ).limit(200).all()
 
     results = []
     for sid, storesid, on_hand, desc, cost, store_name in inv_rows:
-        s = sales_map.get(sid, {"sold_qty": 0, "sold_p": 0, "cogs": 0})
+        s = sales_map.get((sid, storesid), {"sold_qty": 0, "sold_p": 0, "cogs": 0})
         sold_qty = s["sold_qty"]
         sold_p = s["sold_p"]
         cogs = s["cogs"]
@@ -653,11 +679,11 @@ QUERY_TOOL = {
         "raw rows to get a total.\n\n"
         "Tables and useful columns:\n"
         "- sales_documents: one row per receipt. created_datetime, sold_qty, return_qty, "
-        "transaction_subtotal, transaction_total_amt, store_number, document_number. "
-        "group_by: total | date | store.\n"
+        "transaction_subtotal, transaction_total_amt, storesid (store SID), store_number, "
+        "document_number. group_by: total | date | store.\n"
         "- sales_lines: one row per item sold on a receipt (dates come from the receipt). "
         "invn_sbs_item_sid, quantity, price, cost. Sales amount = quantity * price. "
-        "group_by: total | date | item (ranked by qty, or by amount with order_by='amount').\n"
+        "group_by: total | date | store | item (ranked by qty, or by amount with order_by='amount').\n"
         "- inventory: current on-hand quantity. sid (item), qtystoresid (store SID), qtyqty. "
         "group_by: total | item | store.\n"
         "- items: item master. sid, sku, upc, alu, description1, description2, vendorcode, "
@@ -691,8 +717,7 @@ QUERY_TOOL = {
                 "properties": {
                     "start_date": {"type": "string", "description": "YYYY-MM-DD, inclusive"},
                     "end_date": {"type": "string", "description": "YYYY-MM-DD, inclusive"},
-                    "store_number": {"type": "string", "description": "sales_documents.store_number"},
-                    "storesid": {"type": "string", "description": "Store SID (inventory, receiving, transfers, adjustments, open_pos)"},
+                    "storesid": {"type": "string", "description": "Store SID (all tables that have a store)"},
                     "item_sid": {"type": "string", "description": "Item SID"},
                     "search": {"type": "string", "description": "items only: text to match in description, SKU, UPC or ALU"},
                 },
@@ -920,8 +945,8 @@ def _execute_tool(name, inputs, user, db):
         def base(*cols):
             q = db.query(*cols).filter(S.user_id == uid)
             q = _date_filters(q, S.created_datetime, filters)
-            if filters.get("store_number"):
-                q = q.filter(S.store_number == str(filters["store_number"]))
+            if filters.get("storesid"):
+                q = q.filter(S.storesid == str(filters["storesid"]))
             return q
 
         sums = (func.count(S.id).label("receipts"),
@@ -936,9 +961,11 @@ def _execute_tool(name, inputs, user, db):
             return [{"date": str(r[0]), "receipts": r[1], "qty": float(r[2]), "amount": float(r[3])}
                     for r in sorted(rows, key=lambda r: str(r[0]))]
         if group_by == "store":
-            rows = base(S.store_number, *sums).group_by(S.store_number).order_by(
+            rows = base(S.storesid, func.max(models.Store.storename), *sums).outerjoin(
+                models.Store, (models.Store.user_id == S.user_id) & (models.Store.storesid == S.storesid)
+            ).group_by(S.storesid).order_by(
                 func.sum(S.transaction_total_amt).desc()).limit(limit).all()
-            return [{"store_number": r[0], "receipts": r[1], "qty": float(r[2]), "amount": float(r[3])}
+            return [{"storesid": r[0], "store": r[1], "receipts": r[2], "qty": float(r[3]), "amount": float(r[4])}
                     for r in rows]
         q = base(S).order_by(S.created_datetime.desc())
 
@@ -949,8 +976,8 @@ def _execute_tool(name, inputs, user, db):
                 S, (S.user_id == L.user_id) & (S.sid == L.document_sid)
             ).filter(L.user_id == uid)
             q = _date_filters(q, S.created_datetime, filters)
-            if filters.get("store_number"):
-                q = q.filter(S.store_number == str(filters["store_number"]))
+            if filters.get("storesid"):
+                q = q.filter(S.storesid == str(filters["storesid"]))
             if filters.get("item_sid"):
                 q = q.filter(L.invn_sbs_item_sid == str(filters["item_sid"]))
             return q
@@ -968,9 +995,10 @@ def _execute_tool(name, inputs, user, db):
             return [{"date": str(r[0]), "qty": float(r[1]), "amount": float(r[2]), "cost": float(r[3])}
                     for r in sorted(rows, key=lambda r: str(r[0]))]
         if group_by == "store":
-            rows = base(S.store_number, qty, amount, cost).group_by(S.store_number).order_by(
-                amount.desc()).limit(limit).all()
-            return [{"store_number": r[0], "qty": float(r[1]), "amount": float(r[2]), "cost": float(r[3])}
+            rows = base(S.storesid, func.max(models.Store.storename), qty, amount, cost).outerjoin(
+                models.Store, (models.Store.user_id == S.user_id) & (models.Store.storesid == S.storesid)
+            ).group_by(S.storesid).order_by(amount.desc()).limit(limit).all()
+            return [{"storesid": r[0], "store": r[1], "qty": float(r[2]), "amount": float(r[3]), "cost": float(r[4])}
                     for r in rows]
         if group_by == "item":
             rows = base(L.invn_sbs_item_sid, func.max(I.description1), func.max(I.sku), qty, amount, cost
@@ -1270,11 +1298,13 @@ def _handle_sales(payload, user, db):
         if not existing:
             existing = models.SalesDocument(user_id=user.user_id, sid=doc.get("sid"))
             db.add(existing)
-        for field in ["bt_cuid", "subsidiary_number", "store_number", "sold_qty",
-                      "return_qty", "order_qty", "status", "receipt_type", "order_type",
-                      "transaction_subtotal", "sale_total_tax_amt", "transaction_total_amt",
-                      "document_number", "workstation_name"]:
+        for field in ["bt_cuid", "subsidiary_number", "store_number", "status", "receipt_type",
+                      "order_type", "document_number", "workstation_name"]:
             setattr(existing, field, doc.get(field))
+        for field in ["sold_qty", "return_qty", "order_qty", "transaction_subtotal",
+                      "sale_total_tax_amt", "transaction_total_amt"]:
+            setattr(existing, field, _to_decimal(doc.get(field)))
+        existing.storesid = (str(doc.get("store_sid") or "").strip() or None)
         for dt_field in ["created_datetime", "modified_datetime"]:
             if doc.get(dt_field):
                 try:
@@ -1290,11 +1320,11 @@ def _handle_sales(payload, user, db):
                 document_sid=doc.get("sid"),
                 user_id=user.user_id,
                 invn_sbs_item_sid=line.get("invn_sbs_item_sid"),
-                quantity=line.get("quantity"),
-                price=line.get("price"),
-                original_price=line.get("original_price"),
-                cost=line.get("cost"),
-                total_discount_amount=line.get("total_discount_amount"),
+                quantity=_to_decimal(line.get("quantity")),
+                price=_to_decimal(line.get("price")),
+                original_price=_to_decimal(line.get("original_price")),
+                cost=_to_decimal(line.get("cost")),
+                total_discount_amount=_to_decimal(line.get("total_discount_amount")),
                 item_type=line.get("item_type"),
                 upc=line.get("upc"),
                 alu=line.get("alu")

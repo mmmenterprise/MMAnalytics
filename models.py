@@ -127,6 +127,7 @@ class SalesDocument(Base):
     bt_cuid = Column(String(50))
     subsidiary_number = Column(String(20))
     store_number = Column(String(20))
+    storesid = Column(String(30), index=True)  # store SID (sent as "store_sid")
     sold_qty = Column(Numeric(12, 2))
     return_qty = Column(Numeric(12, 2))
     order_qty = Column(Numeric(12, 2))
