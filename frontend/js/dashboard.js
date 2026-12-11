@@ -275,6 +275,7 @@ function drawChart(ctx, canvas, data, metric) {
   }
 }
 
+loadStores();
 loadDashboard();
 loadItems();
 loadChart();
