@@ -11,6 +11,17 @@ import models
 import schemas
 import security
 
+# Our own log messages (loggers named "mma.*") go to stderr at INFO level, so they
+# show up in Render's logs. Nothing is logged that contains a password or token.
+import logging
+_mma_log = logging.getLogger("mma")
+if not _mma_log.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+    _mma_log.addHandler(_handler)
+    _mma_log.setLevel(logging.INFO)
+    _mma_log.propagate = False
+
 # Create tables
 Base.metadata.create_all(bind=engine)
 
@@ -182,12 +193,21 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
     dash_user = db.query(models.DashboardUser).filter(
         models.DashboardUser.email == email, models.DashboardUser.active.is_(True)
     ).first() if email else None
-    if not dash_user or not dash_user.password_hash or \
-            not security.verify_password(payload.password, dash_user.password_hash):
+    if not dash_user:
+        reason = "unknown or inactive email"
+    elif not dash_user.password_hash:
+        reason = "no password set yet"
+    elif not security.verify_password(payload.password, dash_user.password_hash):
+        reason = "wrong password"
+    else:
+        reason = None
+    if reason:
+        auth_log.warning("Login failed for %s: %s", email or "(blank email)", reason)
         raise HTTPException(status_code=401, detail="Invalid email or password")
 
     token = _new_session(db, dash_user)
     db.commit()
+    auth_log.info("Login: %s (account %s)", dash_user.email, dash_user.user_id)
     return {"status": "ok", "token": token, "email": dash_user.email}
 
 
@@ -215,11 +235,12 @@ def password_request(payload: PasswordLinkRequest, background: BackgroundTasks, 
         models.DashboardUser.email == email, models.DashboardUser.active.is_(True)
     ).first()
     if not dash_user:
-        auth_log.info("Password link requested for unknown email %s", email)
+        auth_log.warning("Password link requested for unknown or inactive email %s; no email sent", email)
         return answer
 
     now = datetime.utcnow()
     if dash_user.reset_sent_at and now - dash_user.reset_sent_at < timedelta(seconds=60):
+        auth_log.info("Password link for %s not sent: one was sent less than a minute ago", email)
         return answer  # one email a minute per person
 
     plain = secrets.token_urlsafe(32)
@@ -230,6 +251,8 @@ def password_request(payload: PasswordLinkRequest, background: BackgroundTasks, 
     db.commit()
 
     link = f"{settings.frontend_url.rstrip('/')}/set-password.html?token={plain}"
+    auth_log.info("Password link requested for %s (%s)", dash_user.email,
+                  "first time" if first_time else "reset")
     background.add_task(_send_password_email, dash_user.email, link, first_time)
     return answer
 
@@ -241,6 +264,9 @@ def password_set(payload: PasswordSetRequest, db: Session = Depends(get_db)):
     ).first()
     if not dash_user or not dash_user.active or not dash_user.reset_expires_at \
             or dash_user.reset_expires_at < datetime.utcnow():
+        auth_log.warning("Set password failed: %s",
+                         "link not found or already used" if not dash_user
+                         else f"link for {dash_user.email} is expired or the user is inactive")
         raise HTTPException(status_code=400,
                             detail="This link is invalid or has expired. Please request a new one.")
     _check_new_password(payload.password)
@@ -254,6 +280,7 @@ def password_set(payload: PasswordSetRequest, db: Session = Depends(get_db)):
         models.DashboardSession.dashboard_user_id == dash_user.id).delete()
     token = _new_session(db, dash_user)
     db.commit()
+    auth_log.info("Password set for %s", dash_user.email)
     return {"status": "ok", "token": token, "email": dash_user.email}
 
 
@@ -263,6 +290,7 @@ def password_change(payload: PasswordChangeRequest, authorization: Optional[str]
     session, dash_user = _session_from_header(authorization, db)
     if not dash_user.password_hash or \
             not security.verify_password(payload.current_password, dash_user.password_hash):
+        auth_log.warning("Password change failed for %s: current password incorrect", dash_user.email)
         raise HTTPException(status_code=400, detail="Your current password is incorrect.")
     _check_new_password(payload.new_password)
 
@@ -273,6 +301,7 @@ def password_change(payload: PasswordChangeRequest, authorization: Optional[str]
         models.DashboardSession.dashboard_user_id == dash_user.id,
         models.DashboardSession.id != session.id).delete()
     db.commit()
+    auth_log.info("Password changed for %s", dash_user.email)
     return {"status": "ok"}
 
 # ---------------------------------------------------------------------------
@@ -1125,6 +1154,60 @@ def onboard(payload: schemas.OnboardPayload, authorization: Optional[str] = Head
 # ---------------------------------------------------------------------------
 # Main upload endpoint
 # ---------------------------------------------------------------------------
+upload_log = logging.getLogger("mma.upload")
+
+# The fields each upload type stores: (document/row fields, line fields).
+# Anything else in an upload is not saved, and is logged as "ignored" so missing
+# columns are noticed. Keep these in step with the _handle_* functions below.
+_DOC_LINE = {"itemsid", "cost"}
+UPLOAD_FIELDS = {
+    "subsidiaries": ({"sbssid", "sbsno", "sbsname", "currencycode"}, set()),
+    "stores": ({"storesid", "sbsno", "storeno", "storecode", "storename", "address1", "address2",
+                "address3", "address4", "address5", "address6", "zip"}, set()),
+    "items": ({"sid", "sku", "upc", "alu", "description1", "description2", "vendorcode", "dcscode",
+               "sbsno", "stylesid", "noninventory", "orderable", "kittype", "cost", "price",
+               "lastsolddate", "lastrcvddate", "lastrcvdcost"}, set()),
+    "inventory": ({"sid", "qtystoresid", "qtysbssid", "qtyqty"}, set()),
+    "open_pos": ({"itemsid", "storesid", "sbssid", "qty_on_order", "po_number"}, set()),
+    "sales": ({"sid", "store_sid", "bt_cuid", "subsidiary_number", "store_number", "status",
+               "receipt_type", "order_type", "document_number", "workstation_name", "sold_qty",
+               "return_qty", "order_qty", "transaction_subtotal", "sale_total_tax_amt",
+               "transaction_total_amt", "sale_total_amt", "total_fee_amt", "order_total_amt",
+               "order_total_tax_amt", "created_datetime", "modified_datetime", "items"},
+              {"invn_sbs_item_sid", "quantity", "price", "original_price", "cost",
+               "total_discount_amount", "order_quantity_filled", "item_type", "upc", "alu"}),
+    "receiving": ({"docsid", "storesid", "sbssid", "recvdate", "items"}, _DOC_LINE | {"qty"}),
+    "transfers": ({"docsid", "storesid", "sbssid", "transdate", "items"}, _DOC_LINE | {"qty"}),
+    "adjustments": ({"docsid", "storesid", "sbssid", "adjdate", "items"}, _DOC_LINE | {"deltaqty"}),
+    "logins": ({"logins"}, {"username", "email"}),
+}
+_LINE_KEY = {"logins": "logins"}  # where each type keeps its lines (default "items")
+_ignored_reported = set()  # (account, type, fields) already logged by this process
+
+
+def _log_ignored_fields(upload_type, payload, user):
+    """Warn about fields an upload sends that are not stored. Each distinct set is
+    logged once per account and type until the service restarts (uploads come in
+    many batches with the same fields)."""
+    row_fields, line_fields = UPLOAD_FIELDS[upload_type]
+    line_key = _LINE_KEY.get(upload_type, "items")
+    ignored = {f"(top level) {k}" for k in (payload.model_extra or {})}
+    for row in payload.data or []:
+        if not isinstance(row, dict):
+            continue
+        ignored.update(k for k in row if k not in row_fields)
+        for line in (row.get(line_key) or []) if line_fields else []:
+            if isinstance(line, dict):
+                ignored.update(f"{line_key}.{k}" for k in line if k not in line_fields)
+    if not ignored:
+        return
+    key = (user.user_id, upload_type, frozenset(ignored))
+    if key in _ignored_reported:
+        return
+    _ignored_reported.add(key)
+    upload_log.warning("%s upload for %s: these fields are not stored: %s",
+                       upload_type, user.user_id, ", ".join(sorted(ignored)))
+
 @app.post("/upload", response_model=schemas.StandardResponse)
 def upload(
     payload: schemas.UploadPayload,
@@ -1132,6 +1215,8 @@ def upload(
     db: Session = Depends(get_db)
 ):
     if payload.userID != user.user_id:
+        upload_log.warning("Upload rejected: userID %s does not match the token's account %s",
+                           payload.userID, user.user_id)
         raise HTTPException(status_code=403, detail="userID does not match token")
 
     # Always capture Claude credentials if present on the payload
@@ -1163,9 +1248,14 @@ def upload(
     elif upload_type == "logins":
         _handle_logins(payload, user, db)
     else:
+        upload_log.warning("Upload from %s with unknown uploadType %r ignored",
+                           user.user_id, payload.uploadType)
         return {"status": "error", "message": f"Unknown uploadType: {payload.uploadType}"}
 
     db.commit()
+    upload_log.info("%s upload for %s: %d rows (uploadTime %s)",
+                    upload_type, user.user_id, len(payload.data or []), payload.uploadTime)
+    _log_ignored_fields(upload_type, payload, user)
     return {"status": "ok", "message": f"Processed {upload_type}"}
 
 # ---------------------------------------------------------------------------
@@ -1376,7 +1466,7 @@ def _load_documents(model, payload, user, db, date_field, qty_field):
     docs = {}  # docsid -> document entry
     for entry in payload.data or []:
         if not isinstance(entry, dict) or not entry.get("docsid") or not isinstance(entry.get("items"), list):
-            logger.warning("%s upload for %s: skipped entry without docsid/items: %.200r",
+            upload_log.warning("%s upload for %s: skipped entry without docsid/items: %.200r",
                            payload.uploadType, user.user_id, entry)
             continue
         docs[str(entry["docsid"])] = entry
@@ -1427,25 +1517,35 @@ def _handle_logins(payload, user, db):
             else:
                 auth_log.warning("Logins upload for %s: ignored invalid entry %r", user.user_id, login)
 
-    for email in wanted:
+    added, reactivated, removed = [], [], []
+    for email in sorted(wanted):
         existing = db.query(models.DashboardUser).filter_by(email=email).first()
         if not existing:
             db.add(models.DashboardUser(user_id=user.user_id, email=email, active=True))
+            added.append(email)
         elif existing.user_id != user.user_id:
             auth_log.warning("Logins upload for %s: %s already belongs to account %s; skipped",
                              user.user_id, email, existing.user_id)
-        else:
+        elif not existing.active:
             existing.active = True
+            reactivated.append(email)
 
     if wanted:
         for dash_user in db.query(models.DashboardUser).filter(
                 models.DashboardUser.user_id == user.user_id,
                 models.DashboardUser.active.is_(True)):
             if dash_user.email not in wanted:
+                removed.append(dash_user.email)
                 dash_user.active = False
                 dash_user.reset_token_hash = None
                 db.query(models.DashboardSession).filter(
                     models.DashboardSession.dashboard_user_id == dash_user.id).delete()
+    else:
+        auth_log.warning("Logins upload for %s listed no valid emails; dashboard users unchanged",
+                         user.user_id)
+    for label, emails in (("added", added), ("reactivated", reactivated), ("removed", removed)):
+        if emails:
+            auth_log.info("Logins upload for %s: %s %s", user.user_id, label, ", ".join(emails))
 
 @app.get("/health")
 def health():

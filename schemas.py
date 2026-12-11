@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from typing import Optional, List, Any
 from datetime import datetime
 
@@ -8,6 +8,7 @@ class StandardResponse(BaseModel):
     message: Optional[str] = None
 
 class UploadPayload(BaseModel):
+    model_config = ConfigDict(extra="allow")  # unknown fields are logged, not rejected
     userID: str
     uploadType: str
     uploadTime: str
