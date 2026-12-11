@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>M&M RPro Analytics — Dashboard</title>
-  <link rel="stylesheet" href="css/styles.css?v=4">
+  <link rel="stylesheet" href="css/styles.css?v=5">
 </head>
 <body>
   <header class="header">
@@ -118,12 +118,13 @@
     </section>
   </main>
 
-  <!-- Ask AI Slide-over -->
-  <button id="ask-ai-toggle" class="ask-ai-toggle">Ask AI</button>
-  <div id="chat-panel" class="chat-panel hidden">
+  <!-- Ask Claude panel -->
+  <button id="ask-ai-toggle" class="ask-ai-toggle">Ask Claude</button>
+  <div id="chat-backdrop" class="chat-backdrop hidden"></div>
+  <div id="chat-panel" class="chat-panel hidden" role="dialog" aria-labelledby="chat-title">
     <div class="chat-header">
-      <h3>Ask AI</h3>
-      <button id="close-chat" class="btn-icon">×</button>
+      <h3 id="chat-title">Ask Claude</h3>
+      <button id="close-chat" class="btn-icon" aria-label="Close">×</button>
     </div>
     <div id="chat-messages" class="chat-messages"></div>
     <form id="chat-form" class="chat-form">
@@ -132,7 +133,7 @@
     </form>
   </div>
 
-  <script src="js/dashboard.js?v=4"></script>
-  <script src="js/chat.js?v=4"></script>
+  <script src="js/dashboard.js?v=5"></script>
+  <script src="js/chat.js?v=5"></script>
 </body>
 </html>

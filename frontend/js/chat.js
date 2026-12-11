@@ -11,13 +11,24 @@ const sendBtn = form.querySelector('button[type="submit"]');
 // Earlier questions and answers, sent with each request so follow-ups work.
 const chatHistory = [];
 
-toggle.addEventListener('click', () => {
-  panel.classList.remove('hidden');
-  input.focus();
-});
+const backdrop = document.getElementById('chat-backdrop');
 
-closeBtn.addEventListener('click', () => {
+function openChat() {
+  panel.classList.remove('hidden');
+  backdrop.classList.remove('hidden');
+  input.focus();
+}
+
+function closeChat() {
   panel.classList.add('hidden');
+  backdrop.classList.add('hidden');
+}
+
+toggle.addEventListener('click', openChat);
+closeBtn.addEventListener('click', closeChat);
+backdrop.addEventListener('click', closeChat);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !panel.classList.contains('hidden')) closeChat();
 });
 
 form.addEventListener('submit', async (e) => {
