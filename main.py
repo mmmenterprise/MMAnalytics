@@ -14,6 +14,28 @@ import security
 # Create tables
 Base.metadata.create_all(bind=engine)
 
+def _add_new_columns():
+    """create_all() only creates missing tables. When a column is added to a model,
+    add it to the existing table too, so schema changes never need a table drop.
+    (Only adds nullable columns; never changes or removes anything.)"""
+    from sqlalchemy import inspect, text
+    insp = inspect(engine)
+    with engine.begin() as conn:
+        for table in Base.metadata.sorted_tables:
+            if not insp.has_table(table.name):
+                continue
+            existing = {c["name"] for c in insp.get_columns(table.name)}
+            for col in table.columns:
+                if col.name in existing or not col.nullable or col.primary_key:
+                    continue
+                col_type = col.type.compile(dialect=engine.dialect)
+                conn.execute(text(f'ALTER TABLE {table.name} ADD COLUMN {col.name} {col_type}'))
+                if col.index:
+                    conn.execute(text(f'CREATE INDEX IF NOT EXISTS ix_{table.name}_{col.name} '
+                                      f'ON {table.name} ({col.name})'))
+
+_add_new_columns()
+
 app = FastAPI(title="MMA Server", version="0.1.0")
 
 app.add_middleware(
@@ -1302,7 +1324,8 @@ def _handle_sales(payload, user, db):
                       "order_type", "document_number", "workstation_name"]:
             setattr(existing, field, doc.get(field))
         for field in ["sold_qty", "return_qty", "order_qty", "transaction_subtotal",
-                      "sale_total_tax_amt", "transaction_total_amt"]:
+                      "sale_total_tax_amt", "transaction_total_amt", "sale_total_amt",
+                      "total_fee_amt", "order_total_amt", "order_total_tax_amt"]:
             setattr(existing, field, _to_decimal(doc.get(field)))
         existing.storesid = (str(doc.get("store_sid") or "").strip() or None)
         for dt_field in ["created_datetime", "modified_datetime"]:
@@ -1325,6 +1348,7 @@ def _handle_sales(payload, user, db):
                 original_price=_to_decimal(line.get("original_price")),
                 cost=_to_decimal(line.get("cost")),
                 total_discount_amount=_to_decimal(line.get("total_discount_amount")),
+                order_quantity_filled=_to_decimal(line.get("order_quantity_filled")),
                 item_type=line.get("item_type"),
                 upc=line.get("upc"),
                 alu=line.get("alu")
