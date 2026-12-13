@@ -569,6 +569,8 @@ def _calc_inventory_metrics(metric, cutoff, user, db, store_sid=None):
 
     return {"metric": metric, "current": points}
 
+ITEM_ROWS = 100  # rows in the Item Performance table
+
 @app.get("/dashboard/items")
 def dashboard_items(
     period: str = "7d",
@@ -580,11 +582,12 @@ def dashboard_items(
     cutoff = _period_cutoff(period)
     store_sid = _store_sid(store)
 
-    # Per-item, per-store sales in period (with actual cost)
+    # 1. The top sellers for the period: per item and store, with actual cost.
+    sold_qty_col = func.coalesce(func.sum(models.SalesLine.quantity), 0)
     sales_q = db.query(
         models.SalesLine.invn_sbs_item_sid,
         models.SalesDocument.storesid,
-        func.coalesce(func.sum(models.SalesLine.quantity), 0).label("sold_qty"),
+        sold_qty_col.label("sold_qty"),
         func.coalesce(func.sum(models.SalesLine.quantity * models.SalesLine.price), 0).label("sold_p"),
         func.coalesce(func.sum(models.SalesLine.quantity * models.SalesLine.cost), 0).label("cogs")
     ).join(
@@ -593,43 +596,61 @@ def dashboard_items(
         (models.SalesDocument.sid == models.SalesLine.document_sid)
     ).filter(
         models.SalesLine.user_id == user.user_id,
-        models.SalesDocument.created_datetime >= cutoff
+        models.SalesDocument.created_datetime >= cutoff,
+        models.SalesLine.invn_sbs_item_sid.isnot(None),
     )
     if store_sid:
         sales_q = sales_q.filter(models.SalesDocument.storesid == store_sid)
-    sales_by_item = sales_q.group_by(models.SalesLine.invn_sbs_item_sid, models.SalesDocument.storesid).all()
+    top_sales = sales_q.group_by(
+        models.SalesLine.invn_sbs_item_sid, models.SalesDocument.storesid
+    ).order_by(sold_qty_col.desc()).limit(ITEM_ROWS).all()
 
-    sales_map = {(r[0], r[1]): {"sold_qty": float(r[2] or 0), "sold_p": float(r[3] or 0), "cogs": float(r[4] or 0)}
-                 for r in sales_by_item}
+    rows = {}  # (item sid, store sid) -> figures, in display order
+    for item_sid, storesid, sold_qty, sold_p, cogs in top_sales:
+        rows[(item_sid, storesid)] = {"sold_qty": float(sold_qty or 0), "sold_p": float(sold_p or 0),
+                                      "cogs": float(cogs or 0), "on_hand": 0.0}
 
-    # Inventory + item info
-    inv_rows = db.query(
-        models.Inventory.sid,
-        models.Inventory.qtystoresid,
-        models.Inventory.qtyqty,
-        models.Item.description1,
-        models.Item.cost,
-        models.Store.storename
-    ).outerjoin(
-        models.Item,
-        (models.Item.user_id == models.Inventory.user_id) &
-        (models.Item.sid == models.Inventory.sid)
-    ).outerjoin(
-        models.Store,
-        (models.Store.user_id == models.Inventory.user_id) &
-        (models.Store.storesid == models.Inventory.qtystoresid)
-    ).filter(
-        models.Inventory.user_id == user.user_id,
-        *([models.Inventory.qtystoresid == store_sid] if store_sid else [])
-    ).limit(200).all()
+    # 2. On hand for those items and stores.
+    inv_qty = func.sum(models.Inventory.qtyqty)
+    if rows:
+        for item_sid, storesid, qty in db.query(
+                models.Inventory.sid, models.Inventory.qtystoresid, inv_qty
+        ).filter(
+            models.Inventory.user_id == user.user_id,
+            models.Inventory.sid.in_({k[0] for k in rows}),
+            models.Inventory.qtystoresid.in_({k[1] for k in rows if k[1]}),
+        ).group_by(models.Inventory.sid, models.Inventory.qtystoresid):
+            if (item_sid, storesid) in rows:
+                rows[(item_sid, storesid)]["on_hand"] = float(qty or 0)
+
+    # 3. Fewer than ITEM_ROWS sellers: fill up with the items holding the most stock
+    #    that did not sell in the period (slow movers / excess).
+    if len(rows) < ITEM_ROWS:
+        filler = db.query(models.Inventory.sid, models.Inventory.qtystoresid, inv_qty.label("on_hand")).filter(
+            models.Inventory.user_id == user.user_id,
+            *([models.Inventory.qtystoresid == store_sid] if store_sid else [])
+        ).group_by(models.Inventory.sid, models.Inventory.qtystoresid).having(inv_qty > 0) \
+         .order_by(inv_qty.desc()).limit(ITEM_ROWS + len(rows))
+        for item_sid, storesid, qty in filler:
+            if len(rows) >= ITEM_ROWS:
+                break
+            if (item_sid, storesid) not in rows:
+                rows[(item_sid, storesid)] = {"sold_qty": 0.0, "sold_p": 0.0, "cogs": 0.0,
+                                              "on_hand": float(qty or 0)}
+
+    # 4. Item descriptions/costs and store names.
+    items = {}
+    if rows:
+        items = {sid: (desc, cost) for sid, desc, cost in db.query(
+            models.Item.sid, models.Item.description1, models.Item.cost
+        ).filter(models.Item.user_id == user.user_id, models.Item.sid.in_({k[0] for k in rows}))}
+    store_names = {sid: name for sid, name in db.query(models.Store.storesid, models.Store.storename)
+                   .filter(models.Store.user_id == user.user_id)}
 
     results = []
-    for sid, storesid, on_hand, desc, cost, store_name in inv_rows:
-        s = sales_map.get((sid, storesid), {"sold_qty": 0, "sold_p": 0, "cogs": 0})
-        sold_qty = s["sold_qty"]
-        sold_p = s["sold_p"]
-        cogs = s["cogs"]
-        on_hand = float(on_hand or 0)
+    for (sid, storesid), r in rows.items():
+        desc, cost = items.get(sid, (None, None))
+        sold_qty, sold_p, cogs, on_hand = r["sold_qty"], r["sold_p"], r["cogs"], r["on_hand"]
         cost = float(cost or 0)
         gross_margin = sold_p - cogs
 
@@ -644,7 +665,7 @@ def dashboard_items(
         results.append({
             "sid": sid,
             "description": desc or sid,
-            "store_name": store_name or storesid,
+            "store_name": store_names.get(storesid) or storesid,
             "sold_qty": round(sold_qty, 1),
             "sold_p": f"${sold_p:,.2f}",
             "turn": round(turn, 2),
@@ -654,10 +675,7 @@ def dashboard_items(
             "stockout": "Yes" if stockout else "No",
             "excess": "Yes" if excess else "No"
         })
-
-    # Sort by sold_qty descending
-    results.sort(key=lambda x: x["sold_qty"], reverse=True)
-    return results[:100]
+    return results
 
 @app.get("/dashboard/recommendations")
 def dashboard_recommendations(user: models.User = Depends(get_dashboard_user), db: Session = Depends(get_db)):
