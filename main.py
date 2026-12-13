@@ -331,6 +331,13 @@ def _is_stockout(on_hand, sold_qty, days):
     average sales per day for the period."""
     return sold_qty > 0 and on_hand * days < sold_qty
 
+EXCESS_DAYS = 90  # more stock on hand than this many days of average sales is excess
+
+def _is_excess(on_hand, sold_qty, days):
+    """Excess: on hand would last more than EXCESS_DAYS at the period's average
+    sales per day. Stock that did not sell at all in the period is excess."""
+    return on_hand > 0 and on_hand * days > EXCESS_DAYS * sold_qty
+
 @app.get("/dashboard/stores")
 def dashboard_stores(user: models.User = Depends(get_dashboard_user), db: Session = Depends(get_db)):
     stores = db.query(models.Store.storecode, models.Store.storename, models.Store.storesid).filter(
@@ -419,11 +426,11 @@ def dashboard_summary(
         models.SalesDocument.created_datetime >= cutoff,
         models.SalesLine.invn_sbs_item_sid.isnot(None),
     )).group_by(models.SalesLine.invn_sbs_item_sid, models.SalesDocument.storesid).subquery()
-    inv_sq = db.query(
+    inv_sq = inv_store(db.query(
         models.Inventory.sid.label("item_sid"),
         models.Inventory.qtystoresid.label("storesid"),
         func.sum(models.Inventory.qtyqty).label("on_hand"),
-    ).filter(models.Inventory.user_id == user.user_id).group_by(
+    ).filter(models.Inventory.user_id == user.user_id)).group_by(
         models.Inventory.sid, models.Inventory.qtystoresid).subquery()
     stockout_risks = db.query(func.count()).select_from(sold_sq).outerjoin(
         inv_sq, (inv_sq.c.item_sid == sold_sq.c.item_sid) & (inv_sq.c.storesid == sold_sq.c.storesid)
@@ -432,10 +439,14 @@ def dashboard_summary(
         func.coalesce(inv_sq.c.on_hand, 0) * days < sold_sq.c.sold,
     ).scalar() or 0
 
-    excess_inventory = inv_store(db.query(func.count(models.Inventory.id)).filter(
-        models.Inventory.user_id == user.user_id,
-        models.Inventory.qtyqty >= 50
-    )).scalar() or 0
+    # Excess: item/store pairs with more than EXCESS_DAYS of average sales on hand
+    # (stock that did not sell in the period counts as excess).
+    excess_inventory = db.query(func.count()).select_from(inv_sq).outerjoin(
+        sold_sq, (sold_sq.c.item_sid == inv_sq.c.item_sid) & (sold_sq.c.storesid == inv_sq.c.storesid)
+    ).filter(
+        inv_sq.c.on_hand > 0,
+        inv_sq.c.on_hand * days > EXCESS_DAYS * func.coalesce(sold_sq.c.sold, 0),
+    ).scalar() or 0
 
     return {
         "period": period,
@@ -694,7 +705,7 @@ def dashboard_items(
         stock_sales = (on_hand / sold_qty) if sold_qty else 0
         sell_thru = (sold_qty / (sold_qty + on_hand) * 100) if (sold_qty + on_hand) else 0
         stockout = _is_stockout(on_hand, sold_qty, days)
-        excess = on_hand >= 50
+        excess = _is_excess(on_hand, sold_qty, days)
 
         results.append({
             "sid": sid,
