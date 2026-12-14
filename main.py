@@ -529,8 +529,7 @@ def dashboard_sales_chart(
                                        for cur, p in zip(result["current"], points)]
             return result
 
-        # Inventory-based metrics (no last-year comparison)
-        return _calc_inventory_metrics(metric, cutoff, user, db, store_sid)
+        return {"metric": metric, "current": [], "error": f"Unknown chart measure: {metric}"}
     except Exception as e:
         return {"metric": metric, "current": [], "error": str(e)}
 
@@ -569,119 +568,6 @@ def _sales_chart_points(metric, start, end, user, db, store_sid):
         points.append({"date": key, "value": round(value, 2)})
         d += timedelta(days=1)
     return points
-
-def _calc_inventory_metrics(metric, cutoff, user, db, store_sid=None):
-    from sqlalchemy import func
-
-    def by_store(q, col):
-        return q.filter(col == store_sid) if store_sid else q
-
-    current_oh = by_store(db.query(func.coalesce(func.sum(models.Inventory.qtyqty), 0)).filter(
-        models.Inventory.user_id == user.user_id
-    ), models.Inventory.qtystoresid).scalar() or 0
-    current_oh = float(current_oh)
-
-    # Get daily sales with cost for GM
-    daily_sales = by_store(db.query(
-        func.date(models.SalesDocument.created_datetime).label("day"),
-        func.coalesce(func.sum(models.SalesDocument.sold_qty), 0),
-        func.coalesce(func.sum(models.SalesDocument.transaction_subtotal), 0)
-    ).filter(
-        models.SalesDocument.user_id == user.user_id,
-        models.SalesDocument.created_datetime >= cutoff
-    ), models.SalesDocument.storesid).group_by(func.date(models.SalesDocument.created_datetime)).all()
-    sales_by_day = {str(r[0]): {"qty": float(r[1]), "amt": float(r[2])} for r in daily_sales}
-
-    # Daily COGS from sales lines
-    daily_cogs = by_store(db.query(
-        func.date(models.SalesDocument.created_datetime).label("day"),
-        func.coalesce(func.sum(models.SalesLine.quantity * models.SalesLine.cost), 0)
-    ).select_from(models.SalesLine).join(
-        models.SalesDocument,
-        (models.SalesDocument.user_id == models.SalesLine.user_id) &
-        (models.SalesDocument.sid == models.SalesLine.document_sid)
-    ).filter(
-        models.SalesLine.user_id == user.user_id,
-        models.SalesDocument.created_datetime >= cutoff
-    ), models.SalesDocument.storesid).group_by(func.date(models.SalesDocument.created_datetime)).all()
-    cogs_by_day = {str(r[0]): float(r[1]) for r in daily_cogs}
-
-    # Average item cost for inventory valuation
-    avg_cost = db.query(func.avg(models.Item.cost)).filter(
-        models.Item.user_id == user.user_id,
-        models.Item.cost.isnot(None),
-        models.Item.cost > 0
-    ).scalar() or 1
-    avg_cost = float(avg_cost)
-
-    # Get daily receiving
-    daily_recv = db.query(
-        func.date(models.Receiving.recvdate).label("day"),
-        func.coalesce(func.sum(models.Receiving.qty), 0)
-    ).filter(
-        models.Receiving.user_id == user.user_id,
-        models.Receiving.recvdate >= cutoff
-    ).filter(*([models.Receiving.storesid == store_sid] if store_sid else [])).group_by(func.date(models.Receiving.recvdate)).all()
-    recv_by_day = {str(r[0]): float(r[1]) for r in daily_recv}
-
-    # Get daily transfers out
-    daily_trans = db.query(
-        func.date(models.Transfer.transdate).label("day"),
-        func.coalesce(func.sum(models.Transfer.qty), 0)
-    ).filter(
-        models.Transfer.user_id == user.user_id,
-        models.Transfer.transdate >= cutoff
-    ).filter(*([models.Transfer.storesid == store_sid] if store_sid else [])).group_by(func.date(models.Transfer.transdate)).all()
-    trans_by_day = {str(r[0]): float(r[1]) for r in daily_trans}
-
-    # Get daily adjustments
-    daily_adj = db.query(
-        func.date(models.Adjustment.adjdate).label("day"),
-        func.coalesce(func.sum(models.Adjustment.deltaqty), 0)
-    ).filter(
-        models.Adjustment.user_id == user.user_id,
-        models.Adjustment.adjdate >= cutoff
-    ).filter(*([models.Adjustment.storesid == store_sid] if store_sid else [])).group_by(func.date(models.Adjustment.adjdate)).all()
-    adj_by_day = {str(r[0]): float(r[1]) for r in daily_adj}
-
-    # Build daily on-hand by working backward from current
-    # Collect all dates
-    all_dates = set(sales_by_day.keys()) | set(recv_by_day.keys()) | set(trans_by_day.keys()) | set(adj_by_day.keys())
-    all_dates = sorted(all_dates)
-
-    # Work backward: start from today, reverse movements
-    oh = current_oh
-    daily_oh = {}
-    for d in reversed(all_dates):
-        daily_oh[d] = oh
-        # Reverse the day's movements to get prior day's on-hand
-        sold_qty = sales_by_day.get(d, {}).get("qty", 0)
-        oh = oh + sold_qty - recv_by_day.get(d, 0) + trans_by_day.get(d, 0) - adj_by_day.get(d, 0)
-
-    # Calculate the requested metric per day
-    points = []
-    for d in all_dates:
-        s = sales_by_day.get(d, {"qty": 0, "amt": 0})
-        sold_qty = s["qty"]
-        sold_amt = s["amt"]
-        cogs = cogs_by_day.get(d, 0)
-        onhand = daily_oh.get(d, current_oh)
-        gm = sold_amt - cogs
-        inv_cost = onhand * avg_cost
-
-        if metric == "turn":
-            val = (sold_qty / onhand) if onhand else 0
-        elif metric == "stock_sales":
-            val = (onhand / sold_qty) if sold_qty else 0
-        elif metric == "sell_thru":
-            val = (sold_qty / (sold_qty + onhand) * 100) if (sold_qty + onhand) else 0
-        elif metric == "margin":
-            val = gm  # Sold P$ - COGS
-        else:
-            val = sold_qty
-        points.append({"date": d, "value": round(val, 4)})
-
-    return {"metric": metric, "current": points}
 
 ITEM_ROWS = 100  # rows in the Item Performance table
 

@@ -82,17 +82,7 @@ document.getElementById('period-select').addEventListener('change', () => {
   loadChart();
 });
 
-// Last year can be compared for the sales measures only.
-const LAST_YEAR_METRICS = ['sold_qty', 'sold_p', 'margin'];
-function updateLastYearOption() {
-  const box = document.getElementById('include-last-year');
-  const ok = LAST_YEAR_METRICS.includes(document.getElementById('chart-metric').value);
-  box.disabled = !ok;
-  box.parentElement.title = ok ? '' : 'Last year is available for Sold Qty, Sold P$ and Margin';
-  box.parentElement.style.opacity = ok ? '' : '0.5';
-}
-updateLastYearOption();
-document.getElementById('chart-metric').addEventListener('change', () => { updateLastYearOption(); loadChart(); });
+document.getElementById('chart-metric').addEventListener('change', loadChart);
 document.getElementById('include-last-year').addEventListener('change', loadChart);
 
 document.getElementById('item-filter').addEventListener('input', filterItems);
@@ -192,8 +182,7 @@ async function loadChart() {
   const period = document.getElementById('period-select').value || '30d';
   const metric = document.getElementById('chart-metric').value || 'sold_p';
   const store = document.getElementById('store-select').value || 'all';
-  const lyBox = document.getElementById('include-last-year');
-  const includeLastYear = lyBox.checked && !lyBox.disabled;
+  const includeLastYear = document.getElementById('include-last-year').checked;
   const canvas = document.getElementById('sales-chart');
   const ctx = canvas.getContext('2d');
   ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -202,10 +191,7 @@ async function loadChart() {
   const titles = {
     sold_qty: 'Sold Qty',
     sold_p: 'Sold P$',
-    margin: 'Margin',
-    turn: 'Turn',
-    stock_sales: 'Stock/Sales',
-    sell_thru: 'Sell Thru'
+    margin: 'Margin'
   };
   document.getElementById('chart-title').textContent = titles[metric] || 'Sales';
 
