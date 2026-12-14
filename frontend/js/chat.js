@@ -10,6 +10,8 @@ const sendBtn = form.querySelector('button[type="submit"]');
 
 // Earlier questions and answers, sent with each request so follow-ups work.
 const chatHistory = [];
+// Bumped by Clear, so an answer still on its way to a cleared conversation is dropped.
+let conversationId = 0;
 
 const backdrop = document.getElementById('chat-backdrop');
 
@@ -24,7 +26,17 @@ function closeChat() {
   backdrop.classList.add('hidden');
 }
 
+function clearChat() {
+  conversationId++;
+  chatHistory.length = 0;
+  messages.innerHTML = '';
+  input.value = '';
+  sendBtn.disabled = false;
+  input.focus();
+}
+
 toggle.addEventListener('click', openChat);
+document.getElementById('clear-chat').addEventListener('click', clearChat);
 closeBtn.addEventListener('click', closeChat);
 backdrop.addEventListener('click', closeChat);
 document.addEventListener('keydown', (e) => {
@@ -40,6 +52,7 @@ form.addEventListener('submit', async (e) => {
   input.value = '';
   sendBtn.disabled = true;
   const thinking = addMessage('Thinking…', 'ai', true);
+  const myConversation = conversationId;
 
   try {
     const res = await fetch(`${API_BASE}/ask`, {
@@ -51,6 +64,7 @@ form.addEventListener('submit', async (e) => {
       body: JSON.stringify({ question, history: chatHistory })
     });
 
+    if (myConversation !== conversationId) return;  // cleared while waiting
     thinking.remove();
 
     if (res.status === 401) {
@@ -68,11 +82,14 @@ form.addEventListener('submit', async (e) => {
     addMessage(answer, 'ai');
     chatHistory.push({ role: 'user', content: question }, { role: 'assistant', content: answer });
   } catch (err) {
+    if (myConversation !== conversationId) return;
     thinking.remove();
     addMessage(`Sorry, something went wrong (${err.message}). Please try again.`, 'ai');
   } finally {
-    sendBtn.disabled = false;
-    input.focus();
+    if (myConversation === conversationId) {
+      sendBtn.disabled = false;
+      input.focus();
+    }
   }
 });
 
