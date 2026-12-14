@@ -338,6 +338,77 @@ def _is_excess(on_hand, sold_qty, days):
     sales per day. Stock that did not sell at all in the period is excess."""
     return on_hand > 0 and on_hand * days > EXCESS_DAYS * sold_qty
 
+def _risk_query(kind, cutoff, store_sid, user, db):
+    """Item/store pairs at risk, as a query of (item_sid, storesid, on_hand, sold).
+
+    stockout: sold in the period and on hand < one day's average sales.
+    excess:   on hand > EXCESS_DAYS of average sales (in stock, no sales = excess).
+    """
+    from sqlalchemy import func
+    L, S, I = models.SalesLine, models.SalesDocument, models.Inventory
+    sold_q = db.query(
+        L.invn_sbs_item_sid.label("item_sid"), S.storesid.label("storesid"),
+        func.sum(L.quantity).label("sold"),
+    ).join(S, (S.user_id == L.user_id) & (S.sid == L.document_sid)).filter(
+        L.user_id == user.user_id, S.created_datetime >= cutoff, L.invn_sbs_item_sid.isnot(None))
+    inv_q = db.query(
+        I.sid.label("item_sid"), I.qtystoresid.label("storesid"), func.sum(I.qtyqty).label("on_hand"),
+    ).filter(I.user_id == user.user_id)
+    if store_sid:
+        sold_q = sold_q.filter(S.storesid == store_sid)
+        inv_q = inv_q.filter(I.qtystoresid == store_sid)
+    sold_sq = sold_q.group_by(L.invn_sbs_item_sid, S.storesid).subquery()
+    inv_sq = inv_q.group_by(I.sid, I.qtystoresid).subquery()
+    days = _period_days(cutoff)
+
+    if kind == "stockout":
+        on_hand = func.coalesce(inv_sq.c.on_hand, 0)
+        return db.query(sold_sq.c.item_sid, sold_sq.c.storesid, on_hand.label("on_hand"),
+                        sold_sq.c.sold.label("sold")).select_from(sold_sq).outerjoin(
+            inv_sq, (inv_sq.c.item_sid == sold_sq.c.item_sid) & (inv_sq.c.storesid == sold_sq.c.storesid)
+        ).filter(sold_sq.c.sold > 0, on_hand * days < sold_sq.c.sold)
+
+    sold = func.coalesce(sold_sq.c.sold, 0)
+    return db.query(inv_sq.c.item_sid, inv_sq.c.storesid, inv_sq.c.on_hand.label("on_hand"),
+                    sold.label("sold")).select_from(inv_sq).outerjoin(
+        sold_sq, (sold_sq.c.item_sid == inv_sq.c.item_sid) & (sold_sq.c.storesid == inv_sq.c.storesid)
+    ).filter(inv_sq.c.on_hand > 0, inv_sq.c.on_hand * days > EXCESS_DAYS * sold)
+
+RISK_ROWS = 500  # most rows shown in the Stockout Risks / Excess Inventory lists
+
+def _risk_items(kind, cutoff, store_sid, user, db):
+    """The stockout or excess list: most urgent first (stockout: fastest sellers;
+    excess: most money tied up), with item details."""
+    from sqlalchemy import func
+    q = _risk_query(kind, cutoff, store_sid, user, db).subquery()
+    Item = models.Item
+    value = q.c.on_hand * func.coalesce(Item.cost, 0)
+    order = q.c.sold.desc() if kind == "stockout" else value.desc()
+    rows = db.query(q.c.item_sid, q.c.storesid, q.c.on_hand, q.c.sold,
+                    Item.description1, Item.upc, Item.alu, Item.cost).outerjoin(
+        Item, (Item.user_id == user.user_id) & (Item.sid == q.c.item_sid)
+    ).order_by(order, q.c.item_sid).limit(RISK_ROWS).all()
+    store_names = _store_names(user, db)
+    days = _period_days(cutoff)
+    out = []
+    for item_sid, storesid, on_hand, sold, desc, upc, alu, cost in rows:
+        on_hand, sold = float(on_hand or 0), float(sold or 0)
+        out.append({
+            "sid": item_sid,
+            "description": desc or item_sid,
+            "upc_alu": upc or alu or "",
+            "store_name": store_names.get(storesid) or storesid,
+            "cost": f"${float(cost):,.2f}" if cost is not None else "",
+            "on_hand": round(on_hand, 1),
+            "sold_qty": round(sold, 1),
+            "per_day": round(sold / days, 2),
+        })
+    return out
+
+def _store_names(user, db):
+    return {sid: name for sid, name in db.query(models.Store.storesid, models.Store.storename)
+            .filter(models.Store.user_id == user.user_id)}
+
 GMROI_DAYS = 365  # GMROI is always measured over the last year, whatever the period
 
 def _gmroi_margins(user, db, store_sid=None, item_sids=None):
@@ -416,43 +487,9 @@ def dashboard_summary(
     stock_sales = (on_hand_qty / sold_qty) if sold_qty else 0
     sell_thru = (sold_qty / (sold_qty + on_hand_qty) * 100) if (sold_qty + on_hand_qty) else 0
 
-    # Stockout risks: item/store pairs that sold in the period and have less on hand
-    # than one day's average sales (same rule as the Item Performance table).
-    days = _period_days(cutoff)
-    sold_sq = sales_store(db.query(
-        models.SalesLine.invn_sbs_item_sid.label("item_sid"),
-        models.SalesDocument.storesid.label("storesid"),
-        func.sum(models.SalesLine.quantity).label("sold"),
-    ).join(
-        models.SalesDocument,
-        (models.SalesDocument.user_id == models.SalesLine.user_id) &
-        (models.SalesDocument.sid == models.SalesLine.document_sid)
-    ).filter(
-        models.SalesLine.user_id == user.user_id,
-        models.SalesDocument.created_datetime >= cutoff,
-        models.SalesLine.invn_sbs_item_sid.isnot(None),
-    )).group_by(models.SalesLine.invn_sbs_item_sid, models.SalesDocument.storesid).subquery()
-    inv_sq = inv_store(db.query(
-        models.Inventory.sid.label("item_sid"),
-        models.Inventory.qtystoresid.label("storesid"),
-        func.sum(models.Inventory.qtyqty).label("on_hand"),
-    ).filter(models.Inventory.user_id == user.user_id)).group_by(
-        models.Inventory.sid, models.Inventory.qtystoresid).subquery()
-    stockout_risks = db.query(func.count()).select_from(sold_sq).outerjoin(
-        inv_sq, (inv_sq.c.item_sid == sold_sq.c.item_sid) & (inv_sq.c.storesid == sold_sq.c.storesid)
-    ).filter(
-        sold_sq.c.sold > 0,
-        func.coalesce(inv_sq.c.on_hand, 0) * days < sold_sq.c.sold,
-    ).scalar() or 0
-
-    # Excess: item/store pairs with more than EXCESS_DAYS of average sales on hand
-    # (stock that did not sell in the period counts as excess).
-    excess_inventory = db.query(func.count()).select_from(inv_sq).outerjoin(
-        sold_sq, (sold_sq.c.item_sid == inv_sq.c.item_sid) & (sold_sq.c.storesid == inv_sq.c.storesid)
-    ).filter(
-        inv_sq.c.on_hand > 0,
-        inv_sq.c.on_hand * days > EXCESS_DAYS * func.coalesce(sold_sq.c.sold, 0),
-    ).scalar() or 0
+    # Stockout risks and excess: same rules (and same queries) as the item lists.
+    stockout_risks = _risk_query("stockout", cutoff, store_sid, user, db).count()
+    excess_inventory = _risk_query("excess", cutoff, store_sid, user, db).count()
 
     return {
         "period": period,
@@ -652,12 +689,15 @@ ITEM_ROWS = 100  # rows in the Item Performance table
 def dashboard_items(
     period: str = "7d",
     store: str = "all",
+    view: str = "performance",
     user: models.User = Depends(get_dashboard_user),
     db: Session = Depends(get_db)
 ):
     from sqlalchemy import func
     cutoff = _period_cutoff(period)
     store_sid = _store_sid(store)
+    if view in ("stockout", "excess"):
+        return _risk_items(view, cutoff, store_sid, user, db)
 
     # 1. The top sellers for the period: per item and store, with actual cost.
     sold_qty_col = func.coalesce(func.sum(models.SalesLine.quantity), 0)
@@ -718,17 +758,16 @@ def dashboard_items(
     # 4. Item descriptions/costs and store names.
     items = {}
     if rows:
-        items = {sid: (desc, cost) for sid, desc, cost in db.query(
-            models.Item.sid, models.Item.description1, models.Item.cost
+        items = {sid: (desc, cost, upc or alu or "") for sid, desc, cost, upc, alu in db.query(
+            models.Item.sid, models.Item.description1, models.Item.cost, models.Item.upc, models.Item.alu
         ).filter(models.Item.user_id == user.user_id, models.Item.sid.in_({k[0] for k in rows}))}
-    store_names = {sid: name for sid, name in db.query(models.Store.storesid, models.Store.storename)
-                   .filter(models.Store.user_id == user.user_id)}
+    store_names = _store_names(user, db)
 
     days = _period_days(cutoff)
     margins = _gmroi_margins(user, db, store_sid, {k[0] for k in rows}) if rows else {}
     results = []
     for (sid, storesid), r in rows.items():
-        desc, cost = items.get(sid, (None, None))
+        desc, cost, upc_alu = items.get(sid, (None, None, ""))
         sold_qty, sold_p, cogs, on_hand = r["sold_qty"], r["sold_p"], r["cogs"], r["on_hand"]
         turn = (sold_qty / on_hand) if on_hand else 0
         inv_cost = on_hand * float(cost or 0)
@@ -741,6 +780,7 @@ def dashboard_items(
         results.append({
             "sid": sid,
             "description": desc or sid,
+            "upc_alu": upc_alu,
             "store_name": store_names.get(storesid) or storesid,
             "sold_qty": round(sold_qty, 1),
             "sold_p": f"${sold_p:,.2f}",
