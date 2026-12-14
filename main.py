@@ -365,7 +365,7 @@ def dashboard_summary(
     # Sales aggregates for the period (including COGS from lines)
     sales_q = sales_store(db.query(
         func.coalesce(func.sum(models.SalesDocument.sold_qty), 0),
-        func.coalesce(func.sum(models.SalesDocument.transaction_total_amt), 0)
+        func.coalesce(func.sum(models.SalesDocument.transaction_subtotal), 0)
     ).filter(
         models.SalesDocument.user_id == user.user_id,
         models.SalesDocument.created_datetime >= cutoff
@@ -374,39 +374,14 @@ def dashboard_summary(
     sold_qty = float(sales_q[0] or 0)
     sold_p = float(sales_q[1] or 0)
 
-    # COGS from sales lines
-    cogs = sales_store(db.query(
-        func.coalesce(func.sum(models.SalesLine.quantity * models.SalesLine.cost), 0)
-    ).join(
-        models.SalesDocument,
-        (models.SalesDocument.user_id == models.SalesLine.user_id) &
-        (models.SalesDocument.sid == models.SalesLine.document_sid)
-    ).filter(
-        models.SalesLine.user_id == user.user_id,
-        models.SalesDocument.created_datetime >= cutoff
-    )).scalar() or 0
-    cogs = float(cogs)
-    gross_margin = sold_p - cogs
-
     # Inventory totals (current on-hand)
     inv_q = inv_store(db.query(
         func.coalesce(func.sum(models.Inventory.qtyqty), 0)
     ).filter(models.Inventory.user_id == user.user_id)).scalar() or 0
     on_hand_qty = float(inv_q)
 
-    # Approximate inventory cost (on-hand * item cost)
-    inv_cost = inv_store(db.query(
-        func.coalesce(func.sum(models.Inventory.qtyqty * models.Item.cost), 0)
-    ).join(
-        models.Item,
-        (models.Item.user_id == models.Inventory.user_id) &
-        (models.Item.sid == models.Inventory.sid)
-    ).filter(models.Inventory.user_id == user.user_id)).scalar() or 0
-    inv_cost = float(inv_cost)
-
     # Metrics
     turn = (sold_qty / on_hand_qty) if on_hand_qty else 0
-    gmroi = (gross_margin / inv_cost) if inv_cost else 0
     stock_sales = (on_hand_qty / sold_qty) if sold_qty else 0
     sell_thru = (sold_qty / (sold_qty + on_hand_qty) * 100) if (sold_qty + on_hand_qty) else 0
 
@@ -453,7 +428,6 @@ def dashboard_summary(
         "sold_qty": round(sold_qty, 1),
         "sold_p": f"${sold_p:,.2f}",
         "turn": round(turn, 2),
-        "gmroi": round(gmroi, 2),
         "stock_sales": round(stock_sales, 2),
         "sell_thru": f"{sell_thru:.1f}%",
         "stockout_risks": int(stockout_risks),
@@ -505,7 +479,7 @@ def _sales_chart_points(metric, start, end, user, db, store_sid):
         return q.filter(models.SalesDocument.storesid == store_sid) if store_sid else q
 
     totals = {str(d): (float(qty or 0), float(amt or 0)) for d, qty, amt in in_range(db.query(
-        day, func.sum(models.SalesDocument.sold_qty), func.sum(models.SalesDocument.transaction_total_amt)
+        day, func.sum(models.SalesDocument.sold_qty), func.sum(models.SalesDocument.transaction_subtotal)
     )).group_by(day)}
     cogs = {}
     if metric == "margin":
@@ -542,7 +516,7 @@ def _calc_inventory_metrics(metric, cutoff, user, db, store_sid=None):
     daily_sales = by_store(db.query(
         func.date(models.SalesDocument.created_datetime).label("day"),
         func.coalesce(func.sum(models.SalesDocument.sold_qty), 0),
-        func.coalesce(func.sum(models.SalesDocument.transaction_total_amt), 0)
+        func.coalesce(func.sum(models.SalesDocument.transaction_subtotal), 0)
     ).filter(
         models.SalesDocument.user_id == user.user_id,
         models.SalesDocument.created_datetime >= cutoff
@@ -723,12 +697,7 @@ def dashboard_items(
     for (sid, storesid), r in rows.items():
         desc, cost = items.get(sid, (None, None))
         sold_qty, sold_p, cogs, on_hand = r["sold_qty"], r["sold_p"], r["cogs"], r["on_hand"]
-        cost = float(cost or 0)
-        gross_margin = sold_p - cogs
-
         turn = (sold_qty / on_hand) if on_hand else 0
-        inv_cost = on_hand * cost
-        gmroi = (gross_margin / inv_cost) if inv_cost else 0
         stock_sales = (on_hand / sold_qty) if sold_qty else 0
         sell_thru = (sold_qty / (sold_qty + on_hand) * 100) if (sold_qty + on_hand) else 0
         stockout = _is_stockout(on_hand, sold_qty, days)
@@ -741,7 +710,6 @@ def dashboard_items(
             "sold_qty": round(sold_qty, 1),
             "sold_p": f"${sold_p:,.2f}",
             "turn": round(turn, 2),
-            "gmroi": round(gmroi, 2),
             "stock_sales": round(stock_sales, 2),
             "sell_thru": f"{sell_thru:.1f}%",
             "stockout": "Yes" if stockout else "No",
@@ -820,7 +788,8 @@ QUERY_TOOL = {
         "raw rows to get a total.\n\n"
         "Tables and useful columns:\n"
         "- sales_documents: one row per receipt. created_datetime, sold_qty, return_qty, "
-        "transaction_subtotal, transaction_total_amt, storesid (store SID), store_number, "
+        "transaction_subtotal (sales amount before tax; 'amount' in aggregates), "
+        "transaction_total_amt (including tax), storesid (store SID), store_number, "
         "document_number. group_by: total | date | store.\n"
         "- sales_lines: one row per item sold on a receipt (dates come from the receipt). "
         "invn_sbs_item_sid, quantity, price, cost. Sales amount = quantity * price. "
@@ -1092,7 +1061,7 @@ def _execute_tool(name, inputs, user, db):
 
         sums = (func.count(S.id).label("receipts"),
                 func.coalesce(func.sum(S.sold_qty), 0).label("qty"),
-                func.coalesce(func.sum(S.transaction_total_amt), 0).label("amount"))
+                func.coalesce(func.sum(S.transaction_subtotal), 0).label("amount"))
         if group_by == "total":
             r = base(*sums).first()
             return {"receipts": r[0], "qty": float(r[1]), "amount": float(r[2])}
@@ -1105,7 +1074,7 @@ def _execute_tool(name, inputs, user, db):
             rows = base(S.storesid, func.max(models.Store.storename), *sums).outerjoin(
                 models.Store, (models.Store.user_id == S.user_id) & (models.Store.storesid == S.storesid)
             ).group_by(S.storesid).order_by(
-                func.sum(S.transaction_total_amt).desc()).limit(limit).all()
+                func.sum(S.transaction_subtotal).desc()).limit(limit).all()
             return [{"storesid": r[0], "store": r[1], "receipts": r[2], "qty": float(r[3]), "amount": float(r[4])}
                     for r in rows]
         q = base(S).order_by(S.created_datetime.desc())

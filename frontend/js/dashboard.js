@@ -41,7 +41,6 @@ async function loadDashboard() {
     document.getElementById('sold-qty').textContent = data.sold_qty ?? '—';
     document.getElementById('sold-p').textContent = data.sold_p ?? '—';
     document.getElementById('turn').textContent = data.turn ?? '—';
-    document.getElementById('gmroi').textContent = data.gmroi ?? '—';
     document.getElementById('stock-sales').textContent = data.stock_sales ?? '—';
     document.getElementById('sell-thru').textContent = data.sell_thru ?? '—';
     document.getElementById('stockout-risks').textContent = data.stockout_risks ?? '—';
@@ -119,7 +118,7 @@ async function loadItems() {
     const items = await res.json();
 
     if (!items.length) {
-      tbody.innerHTML = '<tr><td colspan="10" class="empty">No items for this period</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="9" class="empty">No items for this period</td></tr>';
       return;
     }
 
@@ -130,7 +129,6 @@ async function loadItems() {
         <td>${item.sold_qty}</td>
         <td>${item.sold_p}</td>
         <td>${item.turn}</td>
-        <td>${item.gmroi}</td>
         <td>${item.stock_sales}</td>
         <td>${item.sell_thru}</td>
         <td>${item.stockout}</td>
@@ -140,7 +138,7 @@ async function loadItems() {
     filterItems();
   } catch (err) {
     console.error(err);
-    tbody.innerHTML = '<tr><td colspan="10" class="empty">Unable to load items</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="9" class="empty">Unable to load items</td></tr>';
   }
 }
 
