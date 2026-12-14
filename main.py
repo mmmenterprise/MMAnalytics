@@ -338,6 +338,26 @@ def _is_excess(on_hand, sold_qty, days):
     sales per day. Stock that did not sell at all in the period is excess."""
     return on_hand > 0 and on_hand * days > EXCESS_DAYS * sold_qty
 
+GMROI_DAYS = 365  # GMROI is always measured over the last year, whatever the period
+
+def _gmroi_margins(user, db, store_sid=None, item_sids=None):
+    """Gross margin (sales - cost of sales, before tax) over the last GMROI_DAYS,
+    per (item sid, store sid)."""
+    from sqlalchemy import func
+    L, S = models.SalesLine, models.SalesDocument
+    q = db.query(
+        L.invn_sbs_item_sid, S.storesid,
+        func.coalesce(func.sum(L.quantity * L.price), 0) - func.coalesce(func.sum(L.quantity * L.cost), 0),
+    ).join(S, (S.user_id == L.user_id) & (S.sid == L.document_sid)).filter(
+        L.user_id == user.user_id,
+        S.created_datetime >= datetime.utcnow() - timedelta(days=GMROI_DAYS),
+    )
+    if store_sid:
+        q = q.filter(S.storesid == store_sid)
+    if item_sids is not None:
+        q = q.filter(L.invn_sbs_item_sid.in_(item_sids))
+    return {(i, st): float(m or 0) for i, st, m in q.group_by(L.invn_sbs_item_sid, S.storesid)}
+
 @app.get("/dashboard/stores")
 def dashboard_stores(user: models.User = Depends(get_dashboard_user), db: Session = Depends(get_db)):
     stores = db.query(models.Store.storecode, models.Store.storename, models.Store.storesid).filter(
@@ -379,6 +399,17 @@ def dashboard_summary(
         func.coalesce(func.sum(models.Inventory.qtyqty), 0)
     ).filter(models.Inventory.user_id == user.user_id)).scalar() or 0
     on_hand_qty = float(inv_q)
+
+    # GMROI: last year's gross margin / current inventory at cost
+    margin_12m = sum(_gmroi_margins(user, db, store_sid).values())
+    inv_cost = float(inv_store(db.query(
+        func.coalesce(func.sum(models.Inventory.qtyqty * models.Item.cost), 0)
+    ).join(
+        models.Item,
+        (models.Item.user_id == models.Inventory.user_id) &
+        (models.Item.sid == models.Inventory.sid)
+    ).filter(models.Inventory.user_id == user.user_id, models.Inventory.qtyqty > 0)).scalar() or 0)
+    gmroi = (margin_12m / inv_cost) if inv_cost > 0 else 0
 
     # Metrics
     turn = (sold_qty / on_hand_qty) if on_hand_qty else 0
@@ -428,6 +459,7 @@ def dashboard_summary(
         "sold_qty": round(sold_qty, 1),
         "sold_p": f"${sold_p:,.2f}",
         "turn": round(turn, 2),
+        "gmroi": round(gmroi, 2),
         "stock_sales": round(stock_sales, 2),
         "sell_thru": f"{sell_thru:.1f}%",
         "stockout_risks": int(stockout_risks),
@@ -693,11 +725,14 @@ def dashboard_items(
                    .filter(models.Store.user_id == user.user_id)}
 
     days = _period_days(cutoff)
+    margins = _gmroi_margins(user, db, store_sid, {k[0] for k in rows}) if rows else {}
     results = []
     for (sid, storesid), r in rows.items():
         desc, cost = items.get(sid, (None, None))
         sold_qty, sold_p, cogs, on_hand = r["sold_qty"], r["sold_p"], r["cogs"], r["on_hand"]
         turn = (sold_qty / on_hand) if on_hand else 0
+        inv_cost = on_hand * float(cost or 0)
+        gmroi = (margins.get((sid, storesid), 0) / inv_cost) if inv_cost > 0 else 0
         stock_sales = (on_hand / sold_qty) if sold_qty else 0
         sell_thru = (sold_qty / (sold_qty + on_hand) * 100) if (sold_qty + on_hand) else 0
         stockout = _is_stockout(on_hand, sold_qty, days)
@@ -710,6 +745,7 @@ def dashboard_items(
             "sold_qty": round(sold_qty, 1),
             "sold_p": f"${sold_p:,.2f}",
             "turn": round(turn, 2),
+            "gmroi": round(gmroi, 2),
             "stock_sales": round(stock_sales, 2),
             "sell_thru": f"{sell_thru:.1f}%",
             "stockout": "Yes" if stockout else "No",
