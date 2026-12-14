@@ -41,6 +41,7 @@ async function loadDashboard() {
     document.getElementById('sold-qty').textContent = data.sold_qty ?? '—';
     document.getElementById('sold-p').textContent = data.sold_p ?? '—';
     document.getElementById('turn').textContent = data.turn ?? '—';
+    document.getElementById('gmroi').textContent = data.gmroi ?? '—';
     document.getElementById('stock-sales').textContent = data.stock_sales ?? '—';
     document.getElementById('sell-thru').textContent = data.sell_thru ?? '—';
     document.getElementById('stockout-risks').textContent = data.stockout_risks ?? '—';
@@ -106,39 +107,82 @@ function filterItems() {
   });
 }
 
+const GMROI_TIP = 'Gross margin over the last 12 months ÷ current inventory at cost';
+const ITEM_VIEWS = {
+  performance: {
+    note: '',
+    columns: [
+      ['Item', i => i.description || i.sid], ['UPC/ALU', i => i.upc_alu], ['Store', i => i.store_name],
+      ['Sold Qty', i => i.sold_qty], ['Sold P$', i => i.sold_p], ['Turn', i => i.turn],
+      ['GMROI (12 mo)', i => i.gmroi, GMROI_TIP], ['Stock/Sales', i => i.stock_sales],
+      ['Sell Thru', i => i.sell_thru], ['Stockout', i => i.stockout], ['Excess', i => i.excess],
+    ],
+    empty: 'No items for this period',
+  },
+  stockout: {
+    note: 'Items that sold in this period with less on hand than one day of average sales. Fastest sellers first.',
+    columns: [
+      ['Item', i => i.description || i.sid], ['UPC/ALU', i => i.upc_alu], ['Store', i => i.store_name],
+      ['Cost', i => i.cost], ['On Hand', i => i.on_hand],
+    ],
+    empty: 'No stockout risks for this period',
+  },
+  excess: {
+    note: 'Items with more than 90 days of average sales on hand, including stock that did not sell in this period. Most money tied up first.',
+    columns: [
+      ['Item', i => i.description || i.sid], ['UPC/ALU', i => i.upc_alu], ['Store', i => i.store_name],
+      ['Cost', i => i.cost], ['On Hand', i => i.on_hand],
+    ],
+    empty: 'No excess inventory for this period',
+  },
+};
+
+function escapeHtml(v) {
+  return String(v ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+}
+
+document.getElementById('item-view').addEventListener('change', loadItems);
+document.querySelectorAll('.card-link').forEach(card => card.addEventListener('click', () => {
+  document.getElementById('item-view').value = card.dataset.view;
+  loadItems();
+  document.getElementById('items-section').scrollIntoView({ behavior: 'smooth' });
+}));
+
 async function loadItems() {
   const period = document.getElementById('period-select').value || '7d';
   const store = document.getElementById('store-select').value || 'all';
+  const viewName = document.getElementById('item-view').value || 'performance';
+  const view = ITEM_VIEWS[viewName];
+  const thead = document.querySelector('#items-table thead tr');
   const tbody = document.querySelector('#items-table tbody');
+  const cols = view.columns.length;
+  thead.innerHTML = view.columns.map(([name, , tip]) =>
+    `<th${tip ? ` title="${escapeHtml(tip)}"` : ''}>${escapeHtml(name)}</th>`).join('');
+  tbody.innerHTML = `<tr><td colspan="${cols}" class="empty">Loading…</td></tr>`;
+  const note = document.getElementById('item-view-note');
+  note.textContent = view.note;
   try {
-    const res = await fetch(`${API_BASE}/dashboard/items?period=${period}&store=${store}`, {
+    const res = await fetch(`${API_BASE}/dashboard/items?period=${period}&store=${store}&view=${viewName}`, {
       headers: { 'Authorization': `Bearer ${token}` }
     });
     if (!res.ok) throw new Error('Failed to load items');
     const items = await res.json();
+    if (document.getElementById('item-view').value !== viewName) return;  // view changed meanwhile
 
     if (!items.length) {
-      tbody.innerHTML = '<tr><td colspan="9" class="empty">No items for this period</td></tr>';
+      tbody.innerHTML = `<tr><td colspan="${cols}" class="empty">${view.empty}</td></tr>`;
       return;
     }
-
-    tbody.innerHTML = items.map(item => `
-      <tr>
-        <td>${item.description || item.sid}</td>
-        <td>${item.store_name || ''}</td>
-        <td>${item.sold_qty}</td>
-        <td>${item.sold_p}</td>
-        <td>${item.turn}</td>
-        <td>${item.stock_sales}</td>
-        <td>${item.sell_thru}</td>
-        <td>${item.stockout}</td>
-        <td>${item.excess}</td>
-      </tr>
-    `).join('');
+    if (viewName !== 'performance' && items.length >= 500) {
+      note.textContent = view.note + ' Showing the first 500.';
+    }
+    tbody.innerHTML = items.map(item =>
+      '<tr>' + view.columns.map(([, value]) => `<td>${escapeHtml(value(item))}</td>`).join('') + '</tr>'
+    ).join('');
     filterItems();
   } catch (err) {
     console.error(err);
-    tbody.innerHTML = '<tr><td colspan="9" class="empty">Unable to load items</td></tr>';
+    tbody.innerHTML = `<tr><td colspan="${cols}" class="empty">Unable to load items</td></tr>`;
   }
 }
 
