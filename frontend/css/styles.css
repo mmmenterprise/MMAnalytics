@@ -93,9 +93,12 @@ body {
 
 .summary-cards {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  grid-template-columns: repeat(4, 1fr);  /* two rows of four */
   gap: 0.75rem;
   margin-bottom: 2rem;
+}
+@media (max-width: 640px) {
+  .summary-cards { grid-template-columns: repeat(2, 1fr); }
 }
 .card {
   background: var(--card-bg);
