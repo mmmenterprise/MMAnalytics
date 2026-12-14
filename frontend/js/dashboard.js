@@ -82,7 +82,17 @@ document.getElementById('period-select').addEventListener('change', () => {
   loadChart();
 });
 
-document.getElementById('chart-metric').addEventListener('change', loadChart);
+// Last year can be compared for the sales measures only.
+const LAST_YEAR_METRICS = ['sold_qty', 'sold_p', 'margin'];
+function updateLastYearOption() {
+  const box = document.getElementById('include-last-year');
+  const ok = LAST_YEAR_METRICS.includes(document.getElementById('chart-metric').value);
+  box.disabled = !ok;
+  box.parentElement.title = ok ? '' : 'Last year is available for Sold Qty, Sold P$ and Margin';
+  box.parentElement.style.opacity = ok ? '' : '0.5';
+}
+updateLastYearOption();
+document.getElementById('chart-metric').addEventListener('change', () => { updateLastYearOption(); loadChart(); });
 document.getElementById('include-last-year').addEventListener('change', loadChart);
 
 document.getElementById('item-filter').addEventListener('input', filterItems);
@@ -140,7 +150,8 @@ async function loadChart() {
   const period = document.getElementById('period-select').value || '30d';
   const metric = document.getElementById('chart-metric').value || 'sold_p';
   const store = document.getElementById('store-select').value || 'all';
-  const includeLastYear = document.getElementById('include-last-year').checked;
+  const lyBox = document.getElementById('include-last-year');
+  const includeLastYear = lyBox.checked && !lyBox.disabled;
   const canvas = document.getElementById('sales-chart');
   const ctx = canvas.getContext('2d');
   ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -190,7 +201,7 @@ function drawChart(ctx, canvas, data, metric) {
 
   const w = canvas.width;
   const h = canvas.height;
-  const padL = 60, padR = 20, padT = 20, padB = 40;
+  const padL = 60, padR = 20, padT = 34, padB = 40;
   const points = data.current || [];
   if (!points.length) {
     ctx.fillStyle = '#94a3b8';
@@ -200,8 +211,10 @@ function drawChart(ctx, canvas, data, metric) {
     return;
   }
 
-  const values = points.map(p => p.value || 0);
+  const lastYear = data.last_year || [];
+  const values = points.map(p => p.value || 0).concat(lastYear.map(p => p.value || 0));
   const maxVal = Math.max(...values, 1);
+  const money = metric === 'sold_p' || metric === 'margin';
   const plotW = w - padL - padR;
   const plotH = h - padT - padB;
   const stepX = plotW / Math.max(points.length - 1, 1);
@@ -213,7 +226,7 @@ function drawChart(ctx, canvas, data, metric) {
   for (let i = 0; i <= 4; i++) {
     const val = (maxVal / 4) * i;
     const y = padT + plotH - (val / maxVal) * plotH;
-    const label = metric === 'sold_p' ? '$' + val.toFixed(0) : val.toFixed(1);
+    const label = money ? '$' + val.toFixed(0) : val.toFixed(1);
     ctx.fillText(label, padL - 8, y + 4);
     ctx.strokeStyle = '#e2e8f0';
     ctx.beginPath();
@@ -257,21 +270,39 @@ function drawChart(ctx, canvas, data, metric) {
     }
   });
 
-  // Last year
-  if (data.last_year && data.last_year.length) {
-    const ly = data.last_year;
-    const lyStep = plotW / Math.max(ly.length - 1, 1);
+  // Last year: dashed grey line on the same days, with a legend
+  if (lastYear.length) {
+    const ly = lastYear;
     ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = 2;
     ctx.setLineDash([4, 4]);
     ctx.beginPath();
     ly.forEach((p, i) => {
-      const x = padL + i * lyStep;
+      const x = padL + i * stepX;
       const y = padT + plotH - ((p.value || 0) / maxVal) * plotH;
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     });
     ctx.stroke();
     ctx.setLineDash([]);
+
+    const lyTotal = ly.reduce((t, p) => t + (p.value || 0), 0);
+    const curTotal = points.reduce((t, p) => t + (p.value || 0), 0);
+    const fmt = v => money ? '$' + v.toLocaleString(undefined, {maximumFractionDigits: 0})
+                           : v.toLocaleString(undefined, {maximumFractionDigits: 1});
+    ctx.font = '12px sans-serif';
+    ctx.textAlign = 'left';
+    let lx = padL + 8;
+    [['#3b82f6', [], `This year: ${fmt(curTotal)}`],
+     ['#94a3b8', [4, 4], `Last year: ${fmt(lyTotal)}`]].forEach(([color, dash, text]) => {
+      ctx.strokeStyle = color;
+      ctx.setLineDash(dash);
+      ctx.beginPath(); ctx.moveTo(lx, padT - 6); ctx.lineTo(lx + 22, padT - 6); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#475569';
+      ctx.fillText(text, lx + 28, padT - 2);
+      lx += 28 + ctx.measureText(text).width + 24;
+    });
   }
 }
 

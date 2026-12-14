@@ -472,33 +472,60 @@ def dashboard_sales_chart(
     from sqlalchemy import func
     cutoff = _period_cutoff(period)
 
+    store_sid = _store_sid(store)
     try:
-        if metric in ("sold_qty", "sold_p"):
-            if metric == "sold_qty":
-                agg = func.coalesce(func.sum(models.SalesDocument.sold_qty), 0)
-            else:
-                agg = func.coalesce(func.sum(models.SalesDocument.transaction_total_amt), 0)
+        if metric in SALES_CHART_METRICS:
+            now = datetime.utcnow()
+            result = {"metric": metric,
+                      "current": _sales_chart_points(metric, cutoff, now, user, db, store_sid)}
+            if include_last_year:
+                # Same days 52 weeks earlier, so weekdays line up; plotted on this year's dates.
+                shift = timedelta(weeks=52)
+                points = _sales_chart_points(metric, cutoff - shift, now - shift, user, db, store_sid)
+                result["last_year"] = [{"date": cur["date"], "ly_date": p["date"], "value": p["value"]}
+                                       for cur, p in zip(result["current"], points)]
+            return result
 
-            q = db.query(
-                func.date(models.SalesDocument.created_datetime).label("day"),
-                agg
-            ).filter(
-                models.SalesDocument.user_id == user.user_id,
-                models.SalesDocument.created_datetime >= cutoff
-            )
-            if _store_sid(store):
-                q = q.filter(models.SalesDocument.storesid == _store_sid(store))
-            current = q.group_by(func.date(models.SalesDocument.created_datetime)).order_by("day").all()
-
-            return {
-                "metric": metric,
-                "current": [{"date": str(r[0]), "value": float(r[1])} for r in current]
-            }
-
-        # Inventory-based metrics
-        return _calc_inventory_metrics(metric, cutoff, user, db, _store_sid(store))
+        # Inventory-based metrics (no last-year comparison)
+        return _calc_inventory_metrics(metric, cutoff, user, db, store_sid)
     except Exception as e:
         return {"metric": metric, "current": [], "error": str(e)}
+
+SALES_CHART_METRICS = ("sold_qty", "sold_p", "margin")
+
+def _sales_chart_points(metric, start, end, user, db, store_sid):
+    """One point per calendar day from start to end (days without sales are 0)."""
+    from sqlalchemy import func
+    day = func.date(models.SalesDocument.created_datetime)
+
+    def in_range(q):
+        q = q.filter(models.SalesDocument.user_id == user.user_id,
+                     models.SalesDocument.created_datetime >= start,
+                     models.SalesDocument.created_datetime < end)
+        return q.filter(models.SalesDocument.storesid == store_sid) if store_sid else q
+
+    totals = {str(d): (float(qty or 0), float(amt or 0)) for d, qty, amt in in_range(db.query(
+        day, func.sum(models.SalesDocument.sold_qty), func.sum(models.SalesDocument.transaction_total_amt)
+    )).group_by(day)}
+    cogs = {}
+    if metric == "margin":
+        cogs = {str(d): float(c or 0) for d, c in in_range(db.query(
+            day, func.sum(models.SalesLine.quantity * models.SalesLine.cost)
+        ).select_from(models.SalesLine).join(
+            models.SalesDocument,
+            (models.SalesDocument.user_id == models.SalesLine.user_id) &
+            (models.SalesDocument.sid == models.SalesLine.document_sid)
+        ).filter(models.SalesLine.user_id == user.user_id)).group_by(day)}
+
+    points = []
+    d = start.date()
+    while d <= end.date():
+        key = d.isoformat()
+        qty, amt = totals.get(key, (0.0, 0.0))
+        value = qty if metric == "sold_qty" else amt if metric == "sold_p" else amt - cogs.get(key, 0.0)
+        points.append({"date": key, "value": round(value, 2)})
+        d += timedelta(days=1)
+    return points
 
 def _calc_inventory_metrics(metric, cutoff, user, db, store_sid=None):
     from sqlalchemy import func
