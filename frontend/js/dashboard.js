@@ -110,10 +110,10 @@ const ITEM_VIEWS = {
     empty: 'No items for this period',
   },
   stockout: {
-    note: 'Items that sold in this period with less on hand than one day of average sales. Fastest sellers first.',
+    note: 'Items that sold in this period with less on hand than one day of average sales. Fastest sellers first. On Order is from the latest Open POs upload.',
     columns: [
       ['Item', i => i.description || i.sid], ['UPC/ALU', i => i.upc_alu], ['Store', i => i.store_name],
-      ['Cost', i => i.cost], ['On Hand', i => i.on_hand],
+      ['Cost', i => i.cost], ['On Hand', i => i.on_hand], ['On Order', i => i.on_order],
     ],
     empty: 'No stockout risks for this period',
   },

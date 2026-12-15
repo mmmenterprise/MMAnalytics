@@ -390,6 +390,7 @@ def _risk_items(kind, cutoff, store_sid, user, db):
     ).order_by(order, q.c.item_sid).limit(RISK_ROWS).all()
     store_names = _store_names(user, db)
     days = _period_days(cutoff)
+    on_order = _on_order(user, db, {r[0] for r in rows}) if kind == "stockout" and rows else {}
     out = []
     for item_sid, storesid, on_hand, sold, desc, upc, alu, cost in rows:
         on_hand, sold = float(on_hand or 0), float(sold or 0)
@@ -402,8 +403,17 @@ def _risk_items(kind, cutoff, store_sid, user, db):
             "on_hand": round(on_hand, 1),
             "sold_qty": round(sold, 1),
             "per_day": round(sold / days, 2),
+            **({"on_order": round(on_order.get((item_sid, storesid), 0), 1)} if kind == "stockout" else {}),
         })
     return out
+
+def _on_order(user, db, item_sids):
+    """Quantity on open purchase orders (latest Open POs upload), per (item sid, store sid)."""
+    from sqlalchemy import func
+    P = models.OpenPO
+    return {(i, st): float(q or 0) for i, st, q in db.query(
+        P.sid, P.storesid, func.sum(P.qty_on_order)
+    ).filter(P.user_id == user.user_id, P.sid.in_(item_sids)).group_by(P.sid, P.storesid)}
 
 def _store_names(user, db):
     return {sid: name for sid, name in db.query(models.Store.storesid, models.Store.storename)
